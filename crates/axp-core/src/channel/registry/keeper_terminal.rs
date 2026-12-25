@@ -1459,15 +1459,25 @@ fn map_keeper_exit_to_channel_close(
         KeeperExitReason::Interrupted => ChannelCloseReason::Interrupted,
         KeeperExitReason::TimedOut | KeeperExitReason::LogOverflow => ChannelCloseReason::Error,
     };
-    let detail = if exit_code.is_some() || signal.is_some() {
-        Some(serde_json::json!({
-            "exit_code": exit_code,
-            "signal": signal,
-        }))
-    } else {
-        None
+    // why: RFC 0003 §7 gives `{ "exit_code": <n> }` or `{ "signal": "<name>" }`, as
+    // the direct terminal path sends. The keeper's exit record stores the signal
+    // as a number, so it is named again here.
+    let detail = match (exit_code, signal) {
+        (Some(code), _) => Some(serde_json::json!({ "exit_code": code })),
+        (None, Some(sig)) => Some(serde_json::json!({ "signal": signal_name(sig) })),
+        (None, None) => None,
     };
     (close_reason, detail)
+}
+
+#[cfg(unix)]
+fn signal_name(sig: i32) -> String {
+    crate::keeper::terminal_runner::signal_number_to_name(sig)
+}
+
+#[cfg(not(unix))]
+fn signal_name(sig: i32) -> String {
+    format!("SIG({sig})")
 }
 
 fn terminal_signal_name(sig: axp_proto::TerminalSignal) -> &'static str {
@@ -2075,5 +2085,27 @@ mod tests {
         ));
 
         ch.close_and_wait(ChannelCloseReason::Client).await;
+    }
+}
+
+#[cfg(test)]
+mod exit_detail_tests {
+    use super::*;
+    use crate::keeper::records::KeeperExitReason;
+
+    #[test]
+    fn keeper_terminal_exit_detail_has_the_rfc_shape() {
+        let (_, exited) = map_keeper_exit_to_channel_close(KeeperExitReason::Exited, Some(0), None);
+        assert_eq!(exited, Some(serde_json::json!({ "exit_code": 0 })));
+        let (_, signalled) =
+            map_keeper_exit_to_channel_close(KeeperExitReason::Exited, None, Some(15));
+        // why: off unix there is no signal table, so the number is kept.
+        let want = if cfg!(unix) { "SIGTERM" } else { "SIG(15)" };
+        assert_eq!(signalled, Some(serde_json::json!({ "signal": want })));
+        let (_, unnamed) =
+            map_keeper_exit_to_channel_close(KeeperExitReason::Exited, None, Some(99));
+        assert_eq!(unnamed, Some(serde_json::json!({ "signal": "SIG(99)" })));
+        let (_, none) = map_keeper_exit_to_channel_close(KeeperExitReason::Interrupted, None, None);
+        assert_eq!(none, None);
     }
 }

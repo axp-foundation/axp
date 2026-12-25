@@ -732,11 +732,26 @@ mod unix_terminal_runner {
             "SIGTSTP" => Some(20),
             #[cfg(not(target_os = "macos"))]
             "SIGCONT" => Some(18),
+            "SIGWINCH" => Some(28),
             other => other
                 .strip_prefix("SIG(")
                 .and_then(|rest| rest.strip_suffix(')'))
                 .and_then(|num| num.parse::<i32>().ok()),
         }
+    }
+
+    /// The name `axp_sandbox` gives signal `number`, the inverse of
+    /// [`signal_name_to_number`].
+    pub(crate) fn signal_number_to_name(number: i32) -> String {
+        const NAMES: [&str; 17] = [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGABRT", "SIGFPE", "SIGKILL", "SIGSEGV",
+            "SIGPIPE", "SIGALRM", "SIGTERM", "SIGUSR1", "SIGUSR2", "SIGSTOP", "SIGTSTP", "SIGCONT",
+            "SIGWINCH",
+        ];
+        NAMES
+            .iter()
+            .find(|name| signal_name_to_number(name) == Some(number))
+            .map_or_else(|| format!("SIG({number})"), |name| (*name).to_owned())
     }
 
     fn spawn_failed(error: String, cause: Option<&str>, path: Option<String>) -> KeeperControl {
@@ -1834,7 +1849,9 @@ mod unix_terminal_runner {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_terminal_runner::{run_terminal_keeper_loop, signal_name_to_number};
+pub(crate) use unix_terminal_runner::{
+    run_terminal_keeper_loop, signal_name_to_number, signal_number_to_name,
+};
 
 #[cfg(windows)]
 mod win_terminal_runner {
