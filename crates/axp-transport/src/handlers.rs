@@ -1638,7 +1638,10 @@ pub(crate) async fn session_close(
         .runtime
         .close_session_async(&req.session_id)
         .await
-        .map_err(|_| TransportError::Unauthorized)?;
+        // why: only a missing or closing session is `unauthorized`. A failed durable
+        // write leaves the session open for a retry (`SessionStore::mark_closing`), so
+        // the client must see that error, not one that says the session is gone.
+        .map_err(map_session_missing_to_unauthorized)?;
     state.cleanup_ephemeral_workspace(&req.session_id);
     state.purge_inactive_attach_tickets();
     to_value(&SessionCloseResponse::new(true))
@@ -3993,6 +3996,51 @@ mod tests {
         )
         .await;
         assert_eq!(missing["error"]["code"], NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_close_store_failure_is_not_unauthorized_and_the_session_stays_open() {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_state_dir(Some(state_dir.path().to_path_buf()));
+        let state = AppState::new()
+            .try_with_policy(policy)
+            .expect("durable state");
+        let (sid, token) = open_session(&state, &ws).await;
+        let store = state
+            .runtime
+            .durable_store_for_test()
+            .expect("durable store");
+
+        store.fail_writes_for_test(true);
+        let closed = call(
+            &state,
+            "session.close",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        assert!(
+            closed.get("error").is_some(),
+            "the close must fail: {closed}"
+        );
+        assert_ne!(
+            closed["error"]["code"], -32004,
+            "a store failure is not unauthorized: {closed}"
+        );
+
+        store.fail_writes_for_test(false);
+        let retried = call(
+            &state,
+            "session.close",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        assert!(
+            retried.get("error").is_none(),
+            "the retry closes it: {retried}"
+        );
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axp_proto::{ChannelCloseReason, ChannelId, JobId, SessionId};
 use redb::{Database, Durability, MultimapTableDefinition, ReadableTable, TableDefinition};
@@ -111,6 +111,8 @@ pub struct DurableStore {
     /// store, so a later boot never issues them again.
     reserved: [AtomicU64; 4],
     reserve_lock: Mutex<()>,
+    /// Set by tests to make write transactions fail, as a full disk would.
+    fail_writes: AtomicBool,
 }
 
 fn db_err(path: &Path, err: impl std::fmt::Display) -> Error {
@@ -367,6 +369,7 @@ impl DurableStore {
             db,
             reserved: Default::default(),
             reserve_lock: Mutex::new(()),
+            fail_writes: AtomicBool::new(false),
         })
     }
 
@@ -422,6 +425,7 @@ impl DurableStore {
             db,
             reserved: Default::default(),
             reserve_lock: Mutex::new(()),
+            fail_writes: AtomicBool::new(false),
         })
     }
 
@@ -471,7 +475,16 @@ impl DurableStore {
     /// blocking I/O.
     fn begin(&self) -> Result<redb::WriteTransaction> {
         let path = self.db_path();
+        if self.fail_writes.load(Ordering::Relaxed) {
+            return Err(db_err(&path, "write refused for a test"));
+        }
         super::blocking(|| self.db.begin_write().map_err(|e| db_err(&path, e)))
+    }
+
+    /// Make every later write transaction fail, as a full disk would. For tests.
+    #[doc(hidden)]
+    pub fn fail_writes_for_test(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::Relaxed);
     }
 
     /// Commit a write transaction. The disk sync runs as blocking I/O.
