@@ -695,6 +695,12 @@ impl AxpRuntime {
         &self.sessions
     }
 
+    /// The durable store, for tests that inject store faults.
+    #[doc(hidden)]
+    pub fn durable_store_for_test(&self) -> Option<&Arc<crate::durable::DurableStore>> {
+        self.sessions.durable()
+    }
+
     /// Borrow the runtime's [`JobStore`].
     pub fn jobs(&self) -> &JobStore {
         &self.jobs
