@@ -267,7 +267,7 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 
 ## Artifacts and MCP edge
 
-- `PUT <base>/artifacts` stores raw bytes under their lowercase SHA-256 hex digest (optional `x-axp-filename` header) and returns `ArtifactMeta`.
+- `PUT <base>/artifacts` stores raw bytes under their lowercase SHA-256 hex digest (optional `x-axp-filename` header) and returns `ArtifactMeta`. `Content-Type` can have at most 255 bytes. The store keeps at most 65,536 artifacts and removes the oldest first.
 - `GET <base>/artifacts/{id}` returns raw bytes with `ETag`, optional `Content-Disposition` filename, and single byte-range `Range` support (`206 Partial Content`, served via `ArtifactStore::get_range` without loading the whole file on disk-backed stores).
 - `POST <base>/mcp` serves `initialize`, `notifications/*`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (including `artifact://<id>`); `DELETE <base>/mcp` tears down auto-opened `Mcp-Session-Id` sessions.
 

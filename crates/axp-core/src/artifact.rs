@@ -30,6 +30,13 @@ pub fn is_valid_artifact_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Longest media type of an artifact, in bytes.
+const MAX_MEDIA_TYPE_BYTES: usize = 255;
+
+/// Most artifacts a store keeps. The byte limit counts only the content, so without this limit
+/// the metadata of very small artifacts could use any amount of memory.
+const MAX_ARTIFACTS: usize = 65_536;
+
 fn validate_filename(filename: Option<String>) -> Result<Option<String>> {
     let Some(raw) = filename else {
         return Ok(None);
@@ -151,7 +158,15 @@ impl ArtifactStore {
         data: Bytes,
     ) -> Result<ArtifactMeta> {
         let filename = validate_filename(filename)?;
-        self.backend.put(media_type.into(), filename, data)
+        let media_type = media_type.into();
+        if media_type.len() > MAX_MEDIA_TYPE_BYTES {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "the artifact media type must not be longer than {MAX_MEDIA_TYPE_BYTES} bytes"
+                ),
+            });
+        }
+        self.backend.put(media_type, filename, data)
     }
 
     /// Fetch metadata for artifact `id` without loading its payload bytes.
@@ -269,7 +284,7 @@ impl ArtifactBackend for InMemoryArtifactBackend {
         }
 
         let limit = self.max_total_bytes - data.len();
-        while inner.total_bytes > limit {
+        while inner.total_bytes > limit || inner.order.len() >= MAX_ARTIFACTS {
             let Some(oldest_id) = inner.order.pop_front() else {
                 break;
             };
@@ -456,7 +471,7 @@ impl DiskArtifactBackend {
         let mut evicted_ids = Vec::new();
         {
             let mut idx = self.write_idx();
-            while idx.total_bytes > limit {
+            while idx.total_bytes > limit || idx.order.len() > MAX_ARTIFACTS {
                 let Some(oldest_id) = idx.order.pop_front() else {
                     break;
                 };
@@ -532,7 +547,7 @@ impl ArtifactBackend for DiskArtifactBackend {
         }
 
         let limit = self.max_total_bytes - data.len();
-        while idx.total_bytes > limit {
+        while idx.total_bytes > limit || idx.order.len() >= MAX_ARTIFACTS {
             let Some(oldest_id) = idx.order.pop_front() else {
                 break;
             };
@@ -946,5 +961,22 @@ mod tests {
                 .is_err()
         );
         assert!(reopened.get("../etc/passwd").is_none());
+    }
+
+    #[test]
+    fn the_metadata_of_small_artifacts_is_limited() {
+        let store = ArtifactStore::with_max_bytes(1024 * 1024);
+        store
+            .put(
+                "x".repeat(MAX_MEDIA_TYPE_BYTES + 1),
+                Bytes::from_static(b"a"),
+            )
+            .expect_err("the media type is too long");
+        for n in 0..=MAX_ARTIFACTS {
+            store
+                .put("text/plain", Bytes::from(n.to_string()))
+                .expect("put");
+        }
+        assert_eq!(store.len(), MAX_ARTIFACTS);
     }
 }
