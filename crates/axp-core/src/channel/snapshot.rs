@@ -15,8 +15,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use axp_proto::{ChannelId, StateEntry, StateSummary, TerminalCursor, TerminalScreenSnapshot};
+use axp_proto::{ChannelId, StateEntry, StateSummary, TerminalScreenSnapshot};
 
+use super::screen_model::ScreenModel;
 use crate::state_store::WeakHostStateStore;
 use crate::{HostStateStore, StateProvider};
 
@@ -57,7 +58,7 @@ fn parse_screen_uri(uri: &str) -> Option<ChannelId> {
 }
 
 struct ScreenState {
-    parser: vt100::Parser,
+    screen: ScreenModel,
     down_seq: u64,
     revision: u64,
     has_output: bool,
@@ -100,7 +101,7 @@ impl TerminalScreenStore {
 
     /// Register a newly opened terminal channel with initial dimensions `(cols, rows)`.
     ///
-    /// Inserts the initial `vt100::Parser` at revision `1` and publishes a
+    /// Inserts the initial screen at revision `1` and publishes a
     /// [`axp_proto::StateChangeKind::Updated`] event.
     pub fn register(&self, channel_id: &ChannelId, cols: u16, rows: u16) {
         let uri = screen_uri(channel_id);
@@ -109,7 +110,7 @@ impl TerminalScreenStore {
             guard.insert(
                 channel_id.clone(),
                 ScreenState {
-                    parser: vt100::Parser::new(rows, cols, 0),
+                    screen: ScreenModel::new(cols, rows),
                     down_seq: 0,
                     revision: 1,
                     has_output: false,
@@ -123,25 +124,25 @@ impl TerminalScreenStore {
     }
 
     /// Hydrate `channel_id`'s screen state from a keeper-provided
-    /// [`TerminalScreenSnapshot`], seeding the `vt100::Parser` so subsequent
+    /// [`TerminalScreenSnapshot`], seeding the emulator so subsequent
     /// live `down` chunks continue updating from the restored screen.
     pub fn hydrate_snapshot(&self, channel_id: &ChannelId, snapshot: TerminalScreenSnapshot) {
-        let mut parser = vt100::Parser::new(snapshot.rows, snapshot.cols, 0);
+        let mut screen = ScreenModel::new(snapshot.cols, snapshot.rows);
         if snapshot.alternate_screen {
-            parser.process(b"\x1b[?1049h");
+            screen.process(b"\x1b[?1049h");
         }
         if let Some(title) = &snapshot.title {
-            parser.process(format!("\x1b]0;{title}\x07").as_bytes());
+            screen.process(format!("\x1b]0;{title}\x07").as_bytes());
         }
         for (idx, line) in snapshot.lines.iter().enumerate() {
             if !line.is_empty() {
-                parser.process(format!("\x1b[{};1H{}", idx.saturating_add(1), line).as_bytes());
+                screen.process(format!("\x1b[{};1H{}", idx.saturating_add(1), line).as_bytes());
             }
         }
         if !snapshot.cursor.visible {
-            parser.process(b"\x1b[?25l");
+            screen.process(b"\x1b[?25l");
         }
-        parser.process(
+        screen.process(
             format!(
                 "\x1b[{};{}H",
                 snapshot.cursor.row.saturating_add(1),
@@ -156,7 +157,7 @@ impl TerminalScreenStore {
         let rev = {
             let mut guard = self.lock_screens();
             if let Some(entry) = guard.get_mut(channel_id) {
-                entry.parser = parser;
+                entry.screen = screen;
                 entry.down_seq = down_seq;
                 entry.has_output = has_output;
                 entry.cached_snapshot = Some(snapshot);
@@ -166,7 +167,7 @@ impl TerminalScreenStore {
                 guard.insert(
                     channel_id.clone(),
                     ScreenState {
-                        parser,
+                        screen,
                         down_seq,
                         revision: 1,
                         has_output,
@@ -205,7 +206,7 @@ impl TerminalScreenStore {
                     return None;
                 }
                 entry.cached_snapshot = None;
-                entry.parser.process(bytes);
+                entry.screen.process(bytes);
                 entry.down_seq = seq;
                 entry.has_output = true;
                 entry.revision = entry.revision.saturating_add(1);
@@ -229,7 +230,7 @@ impl TerminalScreenStore {
             let mut guard = self.lock_screens();
             guard.get_mut(channel_id).map(|entry| {
                 entry.cached_snapshot = None;
-                entry.parser.set_size(rows, cols);
+                entry.screen.resize(cols, rows);
                 entry.revision = entry.revision.saturating_add(1);
                 (screen_uri(channel_id), entry.revision)
             })
@@ -301,26 +302,7 @@ impl StateProvider for TerminalScreenStore {
             let snapshot = if let Some(cached) = &entry.cached_snapshot {
                 cached.clone()
             } else {
-                let screen = entry.parser.screen();
-                let (rows, cols) = screen.size();
-                let (row, col) = screen.cursor_position();
-                let visible = !screen.hide_cursor();
-                let alternate_screen = screen.alternate_screen();
-                let lines: Vec<String> = screen
-                    .rows(0, cols)
-                    .map(|line| line.trim_end().to_owned())
-                    .collect();
-                let title_str = screen.title();
-                let title = (!title_str.is_empty()).then(|| title_str.to_owned());
-                TerminalScreenSnapshot {
-                    cols,
-                    rows,
-                    cursor: TerminalCursor { row, col, visible },
-                    alternate_screen,
-                    lines,
-                    title,
-                    down_seq: entry.down_seq,
-                }
+                entry.screen.snapshot(entry.down_seq)
             };
             (snapshot, entry.revision)
         };
@@ -348,6 +330,8 @@ mod tests {
     };
     #[cfg(unix)]
     use bytes::Bytes;
+
+    use axp_proto::TerminalCursor;
 
     use super::*;
     #[cfg(unix)]

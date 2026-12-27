@@ -1510,6 +1510,7 @@ async fn run_keeper_terminal_pump(
         #[cfg(windows)]
         windows_profile,
     } = pump;
+    let _finish_on_panic = channel.finish_on_panic();
     #[cfg(unix)]
     let has_env_tree = env_tree.is_some();
     #[cfg(windows)]

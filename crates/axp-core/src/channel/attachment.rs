@@ -13,6 +13,7 @@ use axp_proto::{
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use super::screen_model::terminal_size_error;
 use super::{
     Channel, ChannelLimitsPolicy, DownFrame, QueuedUpItem, QueuedUpKind, TerminalControl,
     touch_session,
@@ -262,12 +263,11 @@ impl ChannelUpWriter {
         if self.is_detached() {
             return Err(UpFrameError::Detached);
         }
-        if matches!(
-            ctrl,
-            TerminalControl::Resize { cols: 0, .. } | TerminalControl::Resize { rows: 0, .. }
-        ) {
+        if let TerminalControl::Resize { cols, rows } = ctrl
+            && let Some(reason) = terminal_size_error(cols, rows)
+        {
             return Err(UpFrameError::Malformed {
-                reason: "resize cols and rows must be greater than 0".to_owned(),
+                reason: format!("resize {reason}"),
             });
         }
         self.try_enqueue_up_item(seq, QueuedUpKind::Control(ctrl), 0)

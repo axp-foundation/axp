@@ -15,6 +15,7 @@ mod attachment;
 pub mod lease;
 mod registry;
 pub mod ring;
+pub(crate) mod screen_model;
 pub mod snapshot;
 pub mod terminal;
 #[cfg(test)]
@@ -571,6 +572,19 @@ impl std::fmt::Debug for Channel {
             .field("owner_session_id", &self.owner_session_id)
             .field("state", &self.state())
             .finish()
+    }
+}
+
+/// See [`Channel::finish_on_panic`].
+pub(crate) struct FinishOnPanic(Arc<Channel>);
+
+impl Drop for FinishOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0
+                .transition_closed(ChannelCloseReason::Interrupted, None);
+            self.0.mark_source_finished();
+        }
     }
 }
 
@@ -1945,6 +1959,11 @@ impl Channel {
         ch.set_keeper_ref(record.keeper);
         ch.set_env_tree_id(record.env_tree_id);
         Ok((ch, shutdown_rx))
+    }
+
+    /// Close the channel if the task that serves it panics, so that nobody waits for it forever.
+    pub(crate) fn finish_on_panic(self: &Arc<Self>) -> FinishOnPanic {
+        FinishOnPanic(Arc::clone(self))
     }
 
     pub(crate) fn mark_source_finished(&self) {
