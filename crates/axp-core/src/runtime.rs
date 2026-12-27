@@ -266,9 +266,9 @@ pub struct AxpRuntime {
     /// environment registry is reachable from the engine and the channel
     /// registry, so a strong reference would keep the runtime alive forever.
     hook_targets: Arc<HookTargets>,
-    /// Abort handles for background session-expiry timers so [`Self::shutdown`]
-    /// releases runtime clones (and any durable store lock) immediately.
-    expiry_tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// Expiry timer of each session that has one. Closing the session or [`Self::shutdown`]
+    /// ends the timer, which holds a runtime clone (and any durable store lock).
+    expiry_tasks: Arc<Mutex<HashMap<SessionId, tokio::task::AbortHandle>>>,
 }
 
 /// The parts of a runtime that environment hooks stop or close.
@@ -410,7 +410,7 @@ impl AxpRuntime {
                 DEFAULT_MAX_IDEMPOTENCY_KEYS_PER_SESSION,
             )),
             hook_targets,
-            expiry_tasks: Arc::new(Mutex::new(Vec::new())),
+            expiry_tasks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1186,21 +1186,8 @@ impl AxpRuntime {
             return Err(err);
         }
 
-        if let Some(exp) = child_expires_at
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let runtime_clone = self.clone();
-            let child_id_clone = child_id.clone();
-            let join = handle.spawn(async move {
-                let delay = exp
-                    .duration_since(std::time::SystemTime::now())
-                    .unwrap_or_default();
-                tokio::time::sleep(delay).await;
-                let _ = runtime_clone.close_session_async(&child_id_clone).await;
-            });
-            let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
-            tasks.retain(|h| !h.is_finished());
-            tasks.push(join.abort_handle());
+        if let Some(exp) = child_expires_at {
+            self.schedule_expiry(child_id.clone(), exp);
         }
 
         Ok(DelegatedSession {
@@ -1265,6 +1252,7 @@ impl AxpRuntime {
             self.environments.on_owner_session_closed(&current_id);
             total_cancelled += self.engine.cancel_for_session(&current_id);
             self.channels.on_session_closed(&current_id);
+            self.cancel_expiry(&current_id);
             let close_res = self.sessions.close(&current_id);
             self.engine.release_windows_session(&current_id);
             if is_root {
@@ -1308,6 +1296,7 @@ impl AxpRuntime {
                 .await;
             total_cancelled += self.engine.cancel_for_session_and_wait(&current_id).await;
             self.channels.on_session_closed_and_wait(&current_id).await;
+            self.cancel_expiry(&current_id);
             let close_res = self.sessions.close(&current_id);
             self.engine.release_windows_session(&current_id);
             if is_root {
@@ -2520,11 +2509,11 @@ impl AxpRuntime {
 
     /// Cancel all active jobs and close all non-detached channels across all sessions.
     pub fn shutdown(&self) -> usize {
-        for handle in self
+        for (_, handle) in self
             .expiry_tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .drain(..)
+            .drain()
         {
             handle.abort();
         }
@@ -3630,6 +3619,27 @@ mod tests {
                 None,
             )
             .expect("a link that stays inside the grant is allowed");
+    }
+
+    #[tokio::test]
+    async fn closing_a_delegated_session_ends_its_expiry_timer() {
+        let runtime = AxpRuntime::new();
+        let (parent, _) = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions::default(),
+            )
+            .expect("open parent");
+        let timers = || runtime.expiry_tasks.lock().expect("timers").len();
+
+        let child = runtime
+            .delegate_session(&parent, &[], Some(3600), None)
+            .expect("delegate");
+        assert_eq!(timers(), 1);
+        runtime.close_session_async(&child.0).await.expect("close");
+        assert_eq!(timers(), 0);
     }
 
     #[tokio::test]

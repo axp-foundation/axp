@@ -1064,16 +1064,25 @@ impl AxpRuntime {
 
     /// Close `session_id` when `expires_at` passes, as a delegated session's
     /// own timer does.
-    fn schedule_expiry(&self, session_id: SessionId, expires_at: SystemTime) {
+    pub(super) fn schedule_expiry(&self, session_id: SessionId, expires_at: SystemTime) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let runtime = self.clone();
+        // Held until the timer is stored, so that the timer cannot look for itself before.
+        let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let timer_id = session_id.clone();
         let join = handle.spawn(async move {
             let delay = expires_at
                 .duration_since(SystemTime::now())
                 .unwrap_or(Duration::ZERO);
             tokio::time::sleep(delay).await;
+            // Closing the session ends its timer, which must not end this task half-way.
+            runtime
+                .expiry_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session_id);
             match runtime.close_session_async(&session_id).await {
                 Ok(_) | Err(Error::SessionNotFound(_)) => {}
                 Err(err) => log_line(&format!(
@@ -1082,9 +1091,19 @@ impl AxpRuntime {
                 )),
             }
         });
-        let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(join.abort_handle());
+        tasks.insert(timer_id, join.abort_handle());
+    }
+
+    /// End the expiry timer of a session that closes.
+    pub(super) fn cancel_expiry(&self, session_id: &SessionId) {
+        let timer = self
+            .expiry_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+        if let Some(timer) = timer {
+            timer.abort();
+        }
     }
 }
 

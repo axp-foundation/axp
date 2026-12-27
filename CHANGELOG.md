@@ -56,6 +56,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- Closing a shared session early now frees its memory right away.
 - MCP clients can no longer use features that are turned off for their session.
 - A client that falls behind on live updates is now told to catch up instead of silently missing changes.
 - Resizing a terminal while a full-screen program runs no longer makes the terminal stop responding.
