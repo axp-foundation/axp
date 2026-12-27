@@ -178,6 +178,59 @@ fn make_mock_channel(
 }
 
 #[tokio::test]
+async fn closing_ends_when_the_task_that_serves_the_channel_panicked() {
+    let (ch, _src) = make_mock_channel(
+        SessionStore::new(),
+        SessionId("s_1".to_owned()),
+        ChannelLimitsPolicy::default(),
+    );
+    ch.set_down_chunk_hook(Some(Arc::new(|_, _, _| panic!("hook failed"))));
+    let pump = Arc::clone(&ch);
+    let served = tokio::spawn(async move {
+        let _finish_on_panic = pump.finish_on_panic();
+        pump.push_down_chunk(Bytes::from_static(b"x"));
+    });
+    assert!(served.await.expect_err("the task panicked").is_panic());
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ch.close_and_wait(ChannelCloseReason::Client),
+    )
+    .await
+    .expect("closing does not wait forever");
+    assert_eq!(ch.state(), ChannelState::Closed);
+}
+
+#[tokio::test]
+async fn a_resize_to_a_huge_size_is_refused() {
+    let sessions = SessionStore::new();
+    let owner = SessionId("s_1".to_owned());
+    sessions
+        .open(
+            owner.clone(),
+            None,
+            EnforcementTier::DevNone,
+            full_terminal_caps(),
+            crate::CapToken::generate().expect("token"),
+        )
+        .expect("open session");
+    let (ch, src) = make_mock_channel(sessions, owner.clone(), ChannelLimitsPolicy::default());
+    let ctl = ch
+        .attach(owner, ChannelRole::Control, None, true, None)
+        .await
+        .expect("attach control");
+    let huge = TerminalControl::Resize {
+        cols: u16::MAX,
+        rows: u16::MAX,
+    };
+    assert!(matches!(
+        ctl.apply_up_control(0, huge).await,
+        Err(UpFrameError::Malformed { .. })
+    ));
+    assert!(src.controls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
     let sessions = SessionStore::new();
     let owner = SessionId("s_1".to_owned());

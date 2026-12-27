@@ -36,6 +36,7 @@ use crate::{
     egress::{EgressProxyHandle, FdBudgetGuard, generate_proxy_password, proxy_env_vars},
 };
 
+use super::screen_model::terminal_size_error;
 use super::{
     BackpressureAction, Channel, ChannelLimitsPolicy, ChannelSource, SourceFuture, TerminalControl,
 };
@@ -210,9 +211,9 @@ fn parse_terminal_params_with_cwd(
 
     let cols = parsed.cols.unwrap_or(DEFAULT_TERMINAL_COLS);
     let rows = parsed.rows.unwrap_or(DEFAULT_TERMINAL_ROWS);
-    if cols == 0 || rows == 0 {
+    if let Some(reason) = terminal_size_error(cols, rows) {
         return Err(Error::InvalidParams {
-            reason: "terminal cols and rows must be greater than 0".to_owned(),
+            reason: format!("terminal {reason}"),
         });
     }
 
@@ -689,6 +690,7 @@ pub(crate) async fn run_terminal_pump(
     sandbox: TerminalSandbox,
     ended_by: Arc<std::sync::Mutex<Option<TerminalSignal>>>,
 ) {
+    let _finish_on_panic = channel.finish_on_panic();
     let pty_io = pty_handle.io();
     let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
         .unwrap_or(65_536)
@@ -809,6 +811,7 @@ pub(crate) async fn run_terminal_pump(
     mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
     egress_proxy: Option<EgressProxyHandle>,
 ) {
+    let _finish_on_panic = channel.finish_on_panic();
     let pty_io = pty_handle.io();
     let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
         .unwrap_or(65_536)
@@ -1014,6 +1017,7 @@ pub(crate) async fn run_env_terminal_pump(
     mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
     tree_guard: Option<EnvironmentTreeGuard>,
 ) {
+    let _finish_on_panic = channel.finish_on_panic();
     let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
         .unwrap_or(65_536)
         .clamp(1, 4 * 1024 * 1024);

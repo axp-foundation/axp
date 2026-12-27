@@ -3,10 +3,11 @@
 
 use std::collections::VecDeque;
 
-use axp_proto::{TerminalCursor, TerminalScreenSnapshot};
+use axp_proto::TerminalScreenSnapshot;
 
 use super::job_runner::KeeperSpawnRequest;
 use super::protocol::{InputFence, QueuedInput};
+use crate::channel::screen_model::{ScreenModel, terminal_size_error};
 use crate::error::{Error, Result};
 
 /// Maximum number of `(control_epoch, epoch_end_seq)` fence entries retained.
@@ -56,7 +57,7 @@ pub struct TerminalKeeperCore {
     down_frames: VecDeque<(u64, Vec<u8>)>,
     down_bytes: usize,
     confirmed_down_seq: Option<u64>,
-    parser: Option<vt100::Parser>,
+    screen: Option<ScreenModel>,
     screen_down_seq: u64,
     up_queue: VecDeque<PendingUpFrame>,
     up_queued_bytes: usize,
@@ -91,7 +92,7 @@ impl TerminalKeeperCore {
             down_frames: VecDeque::new(),
             down_bytes: 0,
             confirmed_down_seq: None,
-            parser: snapshot_enabled.then(|| vt100::Parser::new(rows, cols, 0)),
+            screen: snapshot_enabled.then(|| ScreenModel::new(cols, rows)),
             screen_down_seq: 0,
             up_queue: VecDeque::new(),
             up_queued_bytes: 0,
@@ -213,8 +214,8 @@ impl TerminalKeeperCore {
         let seq = self.down_next_seq;
         self.down_next_seq = self.down_next_seq.saturating_add(1);
 
-        if let Some(parser) = self.parser.as_mut() {
-            parser.process(&data);
+        if let Some(screen) = self.screen.as_mut() {
+            screen.process(&data);
             self.screen_down_seq = seq;
         }
 
@@ -307,8 +308,8 @@ impl TerminalKeeperCore {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = cols;
         self.rows = rows;
-        if let Some(parser) = self.parser.as_mut() {
-            parser.set_size(rows, cols);
+        if let Some(screen) = self.screen.as_mut() {
+            screen.resize(cols, rows);
         }
     }
 
@@ -316,27 +317,7 @@ impl TerminalKeeperCore {
     /// `crates/axp-core/src/channel/snapshot.rs`, when snapshot is enabled.
     #[must_use]
     pub fn screen_snapshot(&self) -> Option<TerminalScreenSnapshot> {
-        let parser = self.parser.as_ref()?;
-        let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        let (row, col) = screen.cursor_position();
-        let visible = !screen.hide_cursor();
-        let alternate_screen = screen.alternate_screen();
-        let lines: Vec<String> = screen
-            .rows(0, cols)
-            .map(|line| line.trim_end().to_owned())
-            .collect();
-        let title_str = screen.title();
-        let title = (!title_str.is_empty()).then(|| title_str.to_owned());
-        Some(TerminalScreenSnapshot {
-            cols,
-            rows,
-            cursor: TerminalCursor { row, col, visible },
-            alternate_screen,
-            lines,
-            title,
-            down_seq: self.screen_down_seq,
-        })
+        Some(self.screen.as_ref()?.snapshot(self.screen_down_seq))
     }
 
     /// Serialize the current [`TerminalScreenSnapshot`] to JSON when enabled.
@@ -960,12 +941,8 @@ mod unix_terminal_runner {
         // Start the supervised PTY tree, or take over an environment tree that
         // its agent started.
         let keeper_pid = std::process::id();
-        let started = if spec.cols == 0 || spec.rows == 0 {
-            Err(spawn_failed(
-                "terminal cols and rows must be greater than 0".to_owned(),
-                None,
-                None,
-            ))
+        let started = if let Some(reason) = terminal_size_error(spec.cols, spec.rows) {
+            Err(spawn_failed(format!("terminal {reason}"), None, None))
         } else if spec.env_tree {
             adopt_env_terminal(&first_link).await.map_err(|e| {
                 spawn_failed(
@@ -1950,11 +1927,11 @@ mod win_terminal_runner {
             .await;
             return 1;
         }
-        if spec.cols == 0 || spec.rows == 0 {
+        if let Some(reason) = terminal_size_error(spec.cols, spec.rows) {
             let _ = send_control_async(
                 &mut first_pipe,
                 &KeeperControl::SpawnFailed {
-                    error: "terminal cols and rows must be greater than 0".to_owned(),
+                    error: format!("terminal {reason}"),
                     cause: None,
                     path: None,
                 },

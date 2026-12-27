@@ -108,7 +108,7 @@ On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), 
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 | `job.attach_ticket` | `session_id`, `cap_token`, `kind` (`"job"` with `job_id`, or `"state_subscribe"` with optional `prefix`) | `ticket`, `expires_at_millis` |
-| `channel.open` | `session_id`, `cap_token`, `kind` (`"terminal"`), `resource` (optional), `params` (optional, kind-specific: `argv`, `cwd`, `env`, `cols`, `rows`, `term`), `bindings` (optional), `idempotency_key` (optional) | `channel_id`, `kind`, `state`, `directions`, `binding`, `limits` |
+| `channel.open` | `session_id`, `cap_token`, `kind` (`"terminal"`), `resource` (optional), `params` (optional, kind-specific: `argv`, `cwd`, `env`, `cols`, `rows` (together at most 1,000,000 cells), `term`), `bindings` (optional), `idempotency_key` (optional) | `channel_id`, `kind`, `state`, `directions`, `binding`, `limits` |
 | `channel.status` | `session_id`, `cap_token`, `channel_id` | `channel_id`, `kind`, `state`, `owner_session_id`, `attachments`, `down_seq`, `up_seq`, optional `close_reason`, optional `detail` |
 | `channel.list` | `session_id`, `cap_token`, optional `kind` | `entries` (array of `channel.status` objects) |
 | `channel.close` | `session_id`, `cap_token`, `channel_id` | `ok` |

@@ -56,6 +56,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- Resizing a terminal while a full-screen program runs no longer makes the terminal stop responding.
 - Jobs stopped by a system shutdown or service restart are now shown as interrupted instead of killed.
 - Tool inputs are now checked against all the common JSON Schema rules, including text patterns, alternatives and shared definitions. Some of these rules were ignored before, so invalid input could reach a tool. The error now names the field to correct.
 - Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
@@ -74,6 +75,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Security
 
+- A very large terminal size can no longer use up the memory of the server. Terminals can have up to one million characters on the screen.
 - File access limits now also apply to folders reached through a shortcut (symbolic link). A path that is itself a broken link is refused.
 - On Linux `kernel-lsm`, jobs without a `net.connect` grant can no longer connect to host pathname Unix sockets (such as container engine sockets, SSH agents, or `axp serve --socket`) on kernels before Linux 7.1 (Landlock ABI 9). Seccomp now uses a strict socket-family allowlist for all trees, blocking `socket(2)` on pre-ABI-9 kernels while keeping `socketpair(AF_UNIX)` available for local anonymous IPC.
 - The Rust client and the command line no longer follow redirects. A redirect to another host could expose your session token. You now get an error that shows the new address. If your server redirects, connect to its final address instead.
