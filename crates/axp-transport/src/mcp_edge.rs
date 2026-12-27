@@ -18,6 +18,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::{job_start_facts, job_start_gate, require_session_profile};
 use crate::{
     TransportError,
     handlers::{
@@ -685,6 +686,15 @@ async fn handle_tools_call(
     session_id: &SessionId,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    {
+        let session = state
+            .sessions
+            .get(session_id)
+            .ok_or(TransportError::Unauthorized)?;
+        let session = session.read().unwrap_or_else(|p| p.into_inner());
+        let (has_execution, supports_capability) = job_start_facts(&session, "capability");
+        job_start_gate(false, has_execution, supports_capability)?;
+    }
     let call_params: CallToolParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
     let arguments = match call_params.arguments {
@@ -983,6 +993,7 @@ fn handle_resources_list(
             "MCP resources are disabled by server policy".into(),
         ));
     }
+    require_session_profile(state, session_id, axp_proto::PROFILE_STATE)?;
     let resp = state.runtime.list_state(session_id, None)?;
     let resources = resp
         .entries
@@ -1009,6 +1020,7 @@ async fn handle_resources_read(
     let read_params: ReadResourceParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
     if let Some(artifact_id) = read_params.uri.strip_prefix("artifact://") {
+        require_session_profile(state, session_id, axp_proto::PROFILE_ARTIFACT)?;
         if state.policy.enforce_artifact_read_grant
             && !session_permits_artifact_read(state, session_id, artifact_id)
         {
@@ -1040,6 +1052,7 @@ async fn handle_resources_read(
         });
     }
 
+    require_session_profile(state, session_id, axp_proto::PROFILE_STATE)?;
     let entry = state
         .runtime
         .read_state_when_known(session_id, &read_params.uri)
@@ -1554,6 +1567,41 @@ mod tests {
                 "idempotentHint": true
             })
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_refuses_what_the_session_did_not_negotiate() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("succeed_tool".into())]);
+        state
+            .sessions
+            .get(&sid)
+            .expect("session")
+            .write()
+            .expect("session lock")
+            .negotiated_profiles
+            .retain(|name, _| name == axp_proto::PROFILE_CORE);
+        let router = build_router(state);
+
+        for (method, params) in [
+            ("tools/call", json!({ "name": "succeed_tool" })),
+            ("resources/list", json!({})),
+            ("resources/read", json!({ "uri": "state://host/presence" })),
+            (
+                "resources/read",
+                json!({ "uri": format!("artifact://{}", "a".repeat(64)) }),
+            ),
+        ] {
+            let (_, body) = post_mcp(
+                &router,
+                &sid,
+                &token,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+            )
+            .await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("not negotiated"), "{method}: {body}");
+        }
     }
 
     #[tokio::test]

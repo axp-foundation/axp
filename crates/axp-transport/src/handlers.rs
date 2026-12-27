@@ -117,7 +117,7 @@ fn require_authorized_session(
     Ok(())
 }
 
-fn require_session_profile(
+pub(crate) fn require_session_profile(
     state: &AppState,
     session_id: &SessionId,
     profile: &str,
