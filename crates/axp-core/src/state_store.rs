@@ -620,6 +620,10 @@ impl StateEventStream {
 
     /// Yield the next matching [`StateChangeEvent`] at or after the current cursor,
     /// or `None` once the owning session closes/expires or the store shuts down.
+    ///
+    /// Also returns `None` when events were dropped from the buffer before this stream read
+    /// them. A subscriber that resumes then gets [`Error::ReplayGap`] and knows it must read
+    /// the state again.
     pub async fn next(&mut self) -> Option<StateChangeEvent> {
         enum Step {
             Yield(StateChangeEvent),
@@ -652,6 +656,10 @@ impl StateEventStream {
             let step = loop {
                 let candidate = {
                     let inner = self.store.read_inner();
+                    if self.cursor > 0 && inner.events.front().is_some_and(|e| e.seq > self.cursor)
+                    {
+                        return None;
+                    }
                     let found = inner
                         .events
                         .iter()
@@ -666,7 +674,11 @@ impl StateEventStream {
                     match found {
                         Some(evt) => Ok(evt),
                         None if inner.closed => Err(true),
-                        None => Err(false),
+                        None => {
+                            // Every event so far was checked, so a later gap starts here.
+                            self.cursor = self.cursor.max(inner.next_seq);
+                            Err(false)
+                        }
                     }
                 };
 
@@ -821,6 +833,29 @@ mod tests {
 
         assert!(store.unregister_provider("scene"));
         assert!(store.read("state://scene/camera").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_that_missed_events_ends_instead_of_skipping_them() {
+        let store = HostStateStore::with_event_capacity(4);
+        store.set("state://a/1", "application/json", serde_json::json!(1));
+        let mut slow = store.subscribe(None, 0);
+        let mut other_prefix = store.subscribe(Some("state://b/".into()), 0);
+        assert_eq!(slow.next().await.expect("first event").seq, 1);
+        let idle = tokio::time::timeout(std::time::Duration::from_millis(20), other_prefix.next());
+        assert!(idle.await.is_err(), "no event for this prefix yet");
+
+        // Unrelated events that still fit do not end a stream that has seen them all.
+        for n in 0..3 {
+            store.set("state://a/1", "application/json", serde_json::json!(n));
+        }
+        store.set("state://b/1", "application/json", serde_json::json!(1));
+        assert_eq!(other_prefix.next().await.expect("own event").seq, 5);
+
+        for n in 0..10 {
+            store.set("state://a/1", "application/json", serde_json::json!(n));
+        }
+        assert_eq!(slow.next().await, None);
     }
 
     #[tokio::test]
