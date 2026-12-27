@@ -8,12 +8,15 @@
 //! TOCTOU races. It also calls `libc::getrlimit` to clamp child limits. The
 //! `pre_exec` hook runs only `setrlimit` and `restrict_self` syscalls on
 //! pre-fork state. It holds no locks and allocates nothing on any path.
-use std::os::fd::{AsFd, AsRawFd};
+use std::ffi::CString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use landlock::{
-    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
+    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr,
+    RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
 use crate::policy::ResourceLimits;
@@ -108,6 +111,33 @@ pub fn build_resolve_unix_ruleset() -> crate::Result<ResolveUnixSupport> {
     }
 }
 
+/// Open a granted path without following a symlink in any of its components.
+///
+/// The grant was checked as a real path. A link that appeared since then would
+/// attach the rule to another location, so the open fails instead.
+fn open_granted_path(path: &Path) -> std::io::Result<OwnedFd> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `open_how` is plain C data for which zeroed bytes are valid.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: `c_path` is NUL-terminated and `how` is a valid `open_how` of the given size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 /// Add a single `PathBeneath` rule to the ruleset.
 ///
 /// `required` sets error handling when the path is invalid or cannot open:
@@ -124,7 +154,16 @@ fn add_path_rule(
             reason: format!("granted path must be absolute: {}", path.display()),
         });
     }
-    let path_fd = match PathFd::new(path) {
+    let opened = if required {
+        open_granted_path(path)
+    } else {
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(path)
+            .map(OwnedFd::from)
+    };
+    let path_fd = match opened {
         Ok(fd) => fd,
         Err(e) => {
             if required {

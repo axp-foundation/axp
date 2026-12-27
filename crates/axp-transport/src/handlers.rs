@@ -1119,7 +1119,13 @@ pub(crate) async fn open_session_with_durability_and_extensions(
                 );
                 for grant in caps.grants() {
                     if !grant.to_string().contains("$workspace")
-                        && !(max_caps.permits(grant) || ceiling.permits(grant))
+                        && !(max_caps.permits(grant)
+                            || ceiling.permits(grant)
+                            || state
+                                .policy
+                                .max_capabilities_real
+                                .as_ref()
+                                .is_some_and(|real| real.permits(grant)))
                     {
                         return Err(TransportError::PolicyDenied(format!(
                             "capability `{grant}` exceeds server policy ceiling"
@@ -1314,20 +1320,29 @@ pub(crate) async fn open_session_with_durability_and_extensions(
         };
 
         let has_terminal_profile = negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL);
-        let resolved_caps = axp_core::expand_channel_capabilities(
+        let requested_caps = axp_core::expand_channel_capabilities(
             &caps.resolve_workspace(workspace.as_ref())?,
             has_terminal_profile,
         );
-        if let Some(max_caps) = &state.policy.max_capabilities {
+        // The check and the session both use the real paths from this one resolution.
+        let resolved_caps =
+            requested_caps.resolve_fs_paths(workspace.as_ref(), opaque_workspace)?;
+        if let Some(max_caps) = &state.policy.max_capabilities_real {
+            // `$workspace` paths in the ceiling are not resolved: a link inside the
+            // workspace must not move the ceiling.
             let resolved_max = max_caps.resolve_workspace(workspace.as_ref()).ok();
             let ceiling = axp_core::expand_channel_capabilities(
                 resolved_max.as_ref().unwrap_or(max_caps),
                 has_terminal_profile,
             );
-            for grant in resolved_caps.grants() {
+            for (requested, grant) in requested_caps.grants().iter().zip(resolved_caps.grants()) {
                 if !ceiling.permits(grant) {
-                    let wire =
-                        axp_core::wire_capability_for(grant, workspace.as_ref(), opaque_workspace);
+                    // Name the requested grant, so that the target of a link stays private.
+                    let wire = axp_core::wire_capability_for(
+                        requested,
+                        workspace.as_ref(),
+                        opaque_workspace,
+                    );
                     let wire_str = wire.as_str();
                     return Err(TransportError::PolicyDenied(format!(
                         "capability `{wire_str}` exceeds server policy ceiling"
@@ -4397,6 +4412,70 @@ mod tests {
             crate::jsonrpc::DENIED,
             "expected outside-workspace grant to be denied: {denied}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_open_checks_the_ceiling_by_real_path() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        for sub in ["ws/inner", "allowed/inner", "secret"] {
+            std::fs::create_dir_all(root.join(sub)).expect("create dir");
+        }
+        symlink(root.join("allowed"), root.join("alias")).expect("link");
+        symlink(root.join("secret"), root.join("allowed/out")).expect("link");
+        symlink("inner", root.join("allowed/in")).expect("link");
+        symlink(root.join("secret"), root.join("ws/out")).expect("link");
+
+        let at = |rel: &str| format!("fs.read({})", root.join(rel).display());
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_max_capabilities_wire(
+                [at("alias"), at("later"), "fs.read($workspace/out)".into()]
+                    .map(axp_proto::Capability),
+            )
+            .expect("parse max_capabilities");
+        // Created after the ceiling was set, as a job with write access could do.
+        symlink(root.join("secret"), root.join("later")).expect("link");
+        let state = AppState::new().with_policy(policy);
+
+        for (grant, allowed) in [
+            (at("allowed/inner"), true),
+            (at("allowed/in"), true),
+            (at("alias/inner"), true),
+            (at("allowed/out"), false),
+            (at("alias/out"), false),
+            (at("later"), false),
+            (at("secret"), false),
+            ("fs.read($workspace/out)".to_owned(), false),
+        ] {
+            let resp = call(
+                &state,
+                "session.open",
+                json!({
+                    "protocol_version": "0.2.0",
+                    "resources": [{ "kind": "workspace", "id": root.join("ws") }],
+                    "capabilities": [grant],
+                    "sandbox_tier": "dev-none"
+                }),
+            )
+            .await;
+            if allowed {
+                assert!(resp.get("error").is_none(), "{grant}: {resp}");
+            } else {
+                assert_eq!(
+                    resp["error"]["code"],
+                    crate::jsonrpc::DENIED,
+                    "{grant}: {resp}"
+                );
+                assert!(
+                    grant == at("secret") || !resp.to_string().contains("secret"),
+                    "the error must not name the target of the link: {resp}"
+                );
+            }
+        }
     }
 
     #[test]

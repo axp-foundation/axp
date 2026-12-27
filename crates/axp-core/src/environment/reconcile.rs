@@ -26,7 +26,7 @@ use super::registry::{
 };
 use super::shares::{
     ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares,
-    resolve_and_pin_shares_with_policy,
+    resolve_and_pin_shares_with_policy, template_max_capabilities,
 };
 use super::state::environment_uri;
 
@@ -773,10 +773,7 @@ impl EnvironmentRegistry {
                 cause: Some("share_identity_unsupported".to_owned()),
             });
         }
-        let max_caps = CapabilitySet::from_wire_strict_indexed(
-            &tpl_cfg.max_capabilities,
-            "/max_capabilities",
-        )?;
+        let max_caps = template_max_capabilities(&tpl_cfg.max_capabilities)?;
         let uncovered = check_grants_cover_environment(&max_caps, None, &pinned.resolved_grants);
         if !uncovered.is_empty() {
             return Err(Error::EnvironmentPolicyDenied {

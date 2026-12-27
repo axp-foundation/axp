@@ -751,7 +751,9 @@ impl AxpRuntime {
     ) -> Result<(SessionId, CapToken)> {
         refuse_unknown_tier(tier)?;
         crate::session::require_supported_protocol_version(&options.protocol_version)?;
-        let capabilities = capabilities.resolve_workspace(workspace.as_ref())?;
+        let capabilities = capabilities
+            .resolve_workspace(workspace.as_ref())?
+            .resolve_fs_paths(workspace.as_ref(), options.opaque_workspace)?;
         if let Some(durable) = self.sessions.durable() {
             crate::capability::check_grants_against_state_dir(
                 &capabilities,
@@ -2691,7 +2693,10 @@ fn attenuate_delegated_capabilities(
     let mut attenuated = Vec::with_capacity(requested.len());
     for wire_cap in requested {
         let rc = RuntimeCapability::parse(wire_cap)?;
-        let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(child_workspace)?;
+        let resolved = CapabilitySet::new(vec![rc])
+            .resolve_workspace(child_workspace)?
+            .resolve_fs_paths(None, false)
+            .map_err(|e| crate::capability::with_requested_grant(e, wire_cap))?;
         let expanded =
             crate::capability::expand_channel_capabilities(&resolved, has_terminal_profile);
         for cap in expanded.grants() {
@@ -3583,6 +3588,48 @@ mod tests {
             got_cancelled.load(std::sync::atomic::Ordering::Acquire),
             "handler must wake with Error::JobCancelled"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegation_checks_the_real_path_of_a_requested_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("real path");
+        let (ws, secret) = (root.join("ws"), root.join("secret"));
+        std::fs::create_dir_all(ws.join("inner")).expect("ws");
+        std::fs::create_dir(&secret).expect("secret");
+        std::os::unix::fs::symlink(&secret, ws.join("out")).expect("link");
+        std::os::unix::fs::symlink("inner", ws.join("in")).expect("link");
+
+        let runtime = AxpRuntime::new();
+        let (parent, _) = runtime
+            .open_session(
+                Some(Workspace::new(&ws).expect("workspace")),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::FsRead(ws.clone())]),
+                SessionOptions::default(),
+            )
+            .expect("open parent");
+        for grant in [
+            "fs.read($workspace/out)".to_owned(),
+            format!("fs.read({})", ws.join("out").display()),
+        ] {
+            let err = runtime
+                .delegate_session(&parent, &[Capability(grant.clone())], Some(60), None)
+                .expect_err("a link that leaves the parent's grant must be denied");
+            assert!(
+                matches!(&err, Error::CapabilityDenied { required } if *required == grant),
+                "{err:?}"
+            );
+        }
+        runtime
+            .delegate_session(
+                &parent,
+                &[Capability("fs.read($workspace/in)".into())],
+                Some(60),
+                None,
+            )
+            .expect("a link that stays inside the grant is allowed");
     }
 
     #[tokio::test]

@@ -108,6 +108,10 @@ pub struct ServerPolicy {
     /// capability must be permitted by this set.
     /// Set only through [`ServerPolicy::with_max_capabilities_wire`], which parses strictly.
     pub(crate) max_capabilities: Option<CapabilitySet>,
+    /// `max_capabilities` with the real path of each absolute path, resolved once when the
+    /// policy is built. A job may be able to write inside the ceiling, so resolving it again
+    /// for each session could follow a link that a job created.
+    pub(crate) max_capabilities_real: Option<CapabilitySet>,
     /// Capabilities whose matching jobs pause for approval before starting
     /// (`axp serve --approve <CAP>`).
     pub(crate) approve_capabilities: Option<CapabilitySet>,
@@ -279,6 +283,7 @@ impl Default for ServerPolicy {
             default_workspace: None,
             default_capabilities: None,
             max_capabilities: None,
+            max_capabilities_real: None,
             approve_capabilities: None,
             job_limits: None,
             default_sandbox_tier: None,
@@ -775,12 +780,21 @@ impl ServerPolicy {
     ///
     /// Strict like [`ServerPolicy::with_default_capabilities_wire`]. This is the only way to set
     /// the ceiling.
+    ///
+    /// A path that is a symbolic link stands for the target it has now. Build the policy again
+    /// after changing the link.
     pub fn with_max_capabilities_wire(
         mut self,
         capabilities: impl IntoIterator<Item = axp_proto::Capability>,
     ) -> Result<Self, TransportError> {
         let wire: Vec<axp_proto::Capability> = capabilities.into_iter().collect();
-        self.max_capabilities = Some(parse_operator_grants("max_capabilities", &wire)?);
+        let ceiling = parse_operator_grants("max_capabilities", &wire)?;
+        self.max_capabilities_real = Some(
+            ceiling
+                .resolve_fs_paths(None, false)
+                .map_err(|e| TransportError::InvalidParams(format!("max_capabilities: {e}")))?,
+        );
+        self.max_capabilities = Some(ceiling);
         Ok(self)
     }
 

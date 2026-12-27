@@ -73,6 +73,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Security
 
+- File access limits now also apply to folders reached through a shortcut (symbolic link). A path that is itself a broken link is refused.
 - On Linux `kernel-lsm`, jobs without a `net.connect` grant can no longer connect to host pathname Unix sockets (such as container engine sockets, SSH agents, or `axp serve --socket`) on kernels before Linux 7.1 (Landlock ABI 9). Seccomp now uses a strict socket-family allowlist for all trees, blocking `socket(2)` on pre-ABI-9 kernels while keeping `socketpair(AF_UNIX)` available for local anonymous IPC.
 - The Rust client and the command line no longer follow redirects. A redirect to another host could expose your session token. You now get an error that shows the new address. If your server redirects, connect to its final address instead.
 - Unauthenticated MCP mode now accepts only loopback connections from the same machine. Do not expose it behind a reverse proxy.
