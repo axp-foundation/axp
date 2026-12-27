@@ -56,6 +56,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- A client that falls behind on live updates is now told to catch up instead of silently missing changes.
 - Resizing a terminal while a full-screen program runs no longer makes the terminal stop responding.
 - Jobs stopped by a system shutdown or service restart are now shown as interrupted instead of killed.
 - Tool inputs are now checked against all the common JSON Schema rules, including text patterns, alternatives and shared definitions. Some of these rules were ignored before, so invalid input could reach a tool. The error now names the field to correct.

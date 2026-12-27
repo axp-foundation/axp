@@ -263,7 +263,7 @@ Each SSE event sets `id` to the sequence `seq`. On `1.x` sessions (and on `0.2.0
 
 Jobs keep running when the client disconnects. Reattach with the job id and the last `id` value received.
 
-`POST <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` + JSON body) and `GET <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` or `?ticket=<ticket>` from `job.attach_ticket`; query-string `cap_token` is rejected with `401 Unauthorized`) stream host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption (returning `409 Conflict` / `-32005` `replay_gap` with `earliest_seq` and `latest_seq` if outside the retained buffer), closing automatically when the session closes/expires or the server shuts down.
+`POST <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` + JSON body) and `GET <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` or `?ticket=<ticket>` from `job.attach_ticket`; query-string `cap_token` is rejected with `401 Unauthorized`) stream host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption (returning `409 Conflict` / `-32005` `replay_gap` with `earliest_seq` and `latest_seq` if outside the retained buffer), closing automatically when the session closes/expires or the server shuts down. The stream also closes when a slow client missed events that are no longer retained; resuming then returns the same `409`.
 
 ## Artifacts and MCP edge
 
