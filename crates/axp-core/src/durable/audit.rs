@@ -26,9 +26,12 @@ fn file_err(path: &Path, reason: impl std::fmt::Display) -> Error {
     }
 }
 
-/// Maximum serialized audit line length accepted during recovery (64 KiB).
+/// Maximum serialized audit line length accepted during recovery (512 KiB).
 /// Guards against unbounded memory allocation on a corrupt line lacking `\n`.
-const MAX_AUDIT_LINE_BYTES: u64 = 64 * 1024;
+///
+/// The longest valid event is an egress summary: 64 hosts of 512 bytes, where JSON can need
+/// 6 bytes for one.
+const MAX_AUDIT_LINE_BYTES: u64 = 512 * 1024;
 
 /// Summary returned by [`SessionAuditFile::open_recovering`].
 #[derive(Debug)]
@@ -183,6 +186,7 @@ impl SessionAuditFile {
         drop(reader);
 
         if saw_corrupt_tail {
+            truncated = true;
             file.set_len(valid_end)
                 .map_err(|e| file_err(path, format!("truncate audit tail: {e}")))?;
             file.sync_all()
@@ -302,6 +306,13 @@ fn write_event_line(file: &mut File, event: &AuditEvent) -> std::io::Result<u64>
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let crc = crate::job::log::crc32c(&payload);
     let prefix = format_crc_prefix(crc);
+    if (prefix.len() + payload.len() + 1) as u64 > MAX_AUDIT_LINE_BYTES {
+        // Recovery would cut the file at such a line, with every event after it.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the audit event is too long",
+        ));
+    }
     file.write_all(&prefix)?;
     file.write_all(&payload)?;
     file.write_all(b"\n")?;
@@ -444,6 +455,49 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_egress_summary_and_later_events_survive_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sess.audit");
+        let host = "\u{1}".repeat(crate::session_audit::MAX_AUDIT_FIELD_BYTES);
+        let destinations = (0..64)
+            .map(|port| {
+                axp_proto::EgressDestinationSummary::new(
+                    host.clone(),
+                    port,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                )
+            })
+            .collect();
+        let mut file = SessionAuditFile::create(&path).expect("create");
+        for (seq, kind) in [
+            (
+                1,
+                AuditEventKind::EgressSummary {
+                    job_id: None,
+                    channel_id: None,
+                    destinations,
+                    truncated: false,
+                },
+            ),
+            (2, AuditEventKind::SessionRestored),
+        ] {
+            file.append(&AuditEvent {
+                seq,
+                timestamp: SystemTime::now(),
+                kind,
+            })
+            .expect("append");
+        }
+        drop(file);
+        let (_, recovered) = SessionAuditFile::open_recovering(&path, 16).expect("reopen");
+        assert_eq!(recovered.events.len(), 2);
+        assert!(!recovered.truncated);
+    }
+
+    #[test]
     fn torn_audit_tail_is_cut_and_appends_continue() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sess.audit");
@@ -464,6 +518,7 @@ mod tests {
             SessionAuditFile::open_recovering(&path, 16).expect("reopen");
         assert_eq!(recovered.events.len(), 1);
         assert_eq!(recovered.events[0].seq, 1);
+        assert!(recovered.truncated, "a cut log is not complete");
         reopened
             .append(&AuditEvent {
                 seq: 2,
