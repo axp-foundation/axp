@@ -75,6 +75,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Security
 
+- Many tiny uploads can no longer use up the memory of the server.
 - A job can no longer cause later entries of the audit log to be lost after a restart.
 - A very large terminal size can no longer use up the memory of the server. Terminals can have up to one million characters on the screen.
 - File access limits now also apply to folders reached through a shortcut (symbolic link). A path that is itself a broken link is refused.
