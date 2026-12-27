@@ -56,6 +56,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- Jobs stopped by a system shutdown or service restart are now shown as interrupted instead of killed.
 - Tool inputs are now checked against all the common JSON Schema rules, including text patterns, alternatives and shared definitions. Some of these rules were ignored before, so invalid input could reach a tool. The error now names the field to correct.
 - Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
 - A `capability` job whose `name` has the `tool:` prefix (for example `tool:read_file`) now fails with `invalid_params` naming the bare tool name, instead of a forbidden error asking for the grant `tool:tool:read_file`. The provider id `tool` is now reserved, so no exposed capability name can start with `tool:`.
