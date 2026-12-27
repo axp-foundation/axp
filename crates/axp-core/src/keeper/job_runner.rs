@@ -369,6 +369,8 @@ mod unix_runner {
     const TEARDOWN_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_HANDSHAKE_EGRESS_FDS: usize = 4;
+    /// How long the keeper waits for its own SIGTERM after SIGTERM ended the job.
+    const SIGTERM_PAIR_GRACE: Duration = Duration::from_millis(500);
     const EXIT_NOTIFY_FLUSH_BUDGET: Duration = Duration::from_millis(50);
 
     pub(crate) struct KeeperLog {
@@ -1372,6 +1374,21 @@ mod unix_runner {
                     }
                 }
             }
+        }
+
+        // why: a service manager stops the whole unit by sending SIGTERM to the job and
+        // to this keeper, in any order. When the job's exit comes first, give the
+        // keeper's own signal a moment to arrive, so the job ends as `interrupted`.
+        if stop_reason.is_none()
+            && !state.env_tree
+            && state
+                .exit
+                .is_some_and(|exit| exit.signal == Some(SignalKind::terminate().as_raw_value()))
+            && tokio::time::timeout(SIGTERM_PAIR_GRACE, sigterm.recv())
+                .await
+                .is_ok()
+        {
+            stop_reason = Some(KeeperExitReason::Interrupted);
         }
 
         // Teardown on Kill, deadline expiry, LogOverflow, or SIGTERM.
@@ -3368,6 +3385,96 @@ mod tests {
             .expect("signed exit record");
         assert_eq!(exit.reason, KeeperExitReason::Interrupted);
         drop(conn.link);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_that_gets_sigterm_just_before_its_keeper_ends_as_interrupted() {
+        use axp_sandbox::{EnforcementTier, SandboxPolicy};
+
+        use crate::job::log::FileJobReplayLog;
+        use crate::keeper::records::{
+            create_keeper_dir, generate_keeper_key, read_and_verify_exit, read_identity,
+            write_key_file,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wrapper = write_test_keeper_wrapper(dir.path());
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let keeper_dir = create_keeper_dir(&state_dir, "j_term").expect("keeper dir");
+        let key = generate_keeper_key().expect("key");
+        write_key_file(&keeper_dir, &key).expect("write key");
+
+        let log_path = state_dir.join("j_term.log");
+        drop(FileJobReplayLog::with_cap(&log_path, 1024 * 1024).expect("init log"));
+
+        let spec = KeeperSpawnSpec {
+            argv: vec!["sh".to_owned(), "-c".to_owned(), "exec sleep 30".to_owned()],
+            env: vec![("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned())],
+            cwd: dir.path().to_path_buf(),
+            policy: SandboxPolicy::from_parts(
+                EnforcementTier::DevNone,
+                vec![dir.path().to_path_buf()],
+                vec![dir.path().to_path_buf()],
+                true,
+                false,
+            ),
+            tty: false,
+            cols: 80,
+            rows: 24,
+            log_path: Some(log_path),
+            log_cap_bytes: Some(1024 * 1024),
+            spawn_log_path: None,
+            terminal_retention_bytes: None,
+            terminal_window_bytes: None,
+            terminal_max_frame_bytes: None,
+            terminal_snapshot: false,
+            reattach_window_ms: 60_000,
+            job_timeout_ms: Some(60_000),
+            session_expires_at_ms: None,
+            session_idle_deadline_ms: None,
+            egress_proxy: false,
+            egress_credential: None,
+            windows_app_container: None,
+            env_tree: false,
+        };
+
+        let mut conn = spawn_keeper_job(KeeperSpawnRequest {
+            keeper_exe: wrapper,
+            keeper_dir: keeper_dir.clone(),
+            owner: "j_term".to_owned(),
+            spec,
+            first_net_grant: "net.connect".to_owned(),
+        })
+        .await
+        .expect("spawn keeper");
+
+        let identity = read_identity(&keeper_dir)
+            .expect("read identity")
+            .expect("identity");
+
+        let sigterm = |pid: u32| {
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("run kill");
+            assert!(status.success(), "SIGTERM to {pid}");
+        };
+        sigterm(conn.pid);
+        // The keeper sees the job's exit first, as when the job is signalled first.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        sigterm(identity.pid);
+
+        let wait_dl = Instant::now() + Duration::from_secs(60);
+        while !matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
+            assert!(Instant::now() < wait_dl, "the keeper did not exit");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let exit = read_and_verify_exit(&keeper_dir, &key, "j_term")
+            .expect("read exit")
+            .expect("signed exit record");
+        assert_eq!(exit.reason, KeeperExitReason::Interrupted);
     }
 
     #[cfg(unix)]
