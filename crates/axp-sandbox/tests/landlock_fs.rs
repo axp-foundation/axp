@@ -619,3 +619,32 @@ async fn dotdot_traversal_to_outside_file_fails_eacces() {
         .await;
     }
 }
+
+/// A grant whose path became a link after it was checked must fail the job
+/// instead of moving the Landlock rule to the target of the link.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_granted_path_that_is_a_link_is_refused() {
+    if !require_landlock("a_granted_path_that_is_a_link_is_refused") {
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).expect("real path");
+    fs::create_dir_all(root.join("secret/sub")).expect("create secret");
+    std::os::unix::fs::symlink(root.join("secret"), root.join("link")).expect("link");
+
+    for (path, ok) in [("link", false), ("link/sub", false), ("secret", true)] {
+        for write in [false, true] {
+            let granted = vec![root.join(path)];
+            let (read, write) = if write {
+                (vec![], granted)
+            } else {
+                (granted, vec![])
+            };
+            let policy =
+                SandboxPolicy::from_parts(EnforcementTier::KernelLsm, read, write, true, false);
+            let mut cmd = tokio::process::Command::new("true");
+            assert_eq!(policy.apply(&mut cmd).is_ok(), ok, "{path}");
+        }
+    }
+}

@@ -253,6 +253,34 @@ pub fn resolve_and_pin_shares_with_policy(
     })
 }
 
+/// The real spelling of an existing directory `path` that goes through no link.
+///
+/// Windows short names (`RUNNER~1`) and ignored letter case give one directory
+/// several spellings, while the grants of a session hold only the real one. A path
+/// through a link is kept as written, because a share must not follow it.
+fn real_spelling(path: &std::path::Path) -> PathBuf {
+    // On Linux a path without links has only one spelling.
+    if cfg!(target_os = "linux") || resolve_share_dir(path).is_err() {
+        return path.to_path_buf();
+    }
+    crate::workspace::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The `max_capabilities` of a template, with paths spelled like those of a pinned share.
+pub(super) fn template_max_capabilities(wire: &[Capability]) -> Result<CapabilitySet> {
+    let max = CapabilitySet::from_wire_strict_indexed(wire, "/max_capabilities")?;
+    Ok(CapabilitySet::new(
+        max.grants()
+            .iter()
+            .map(|grant| match grant {
+                RuntimeCapability::FsRead(p) => RuntimeCapability::FsRead(real_spelling(p)),
+                RuntimeCapability::FsWrite(p) => RuntimeCapability::FsWrite(real_spelling(p)),
+                other => other.clone(),
+            })
+            .collect(),
+    ))
+}
+
 fn resolve_abs_share(
     path: &std::path::Path,
     is_write: bool,
@@ -261,7 +289,8 @@ fn resolve_abs_share(
     provider: &str,
     policy: &EnvironmentPolicy,
 ) -> Result<(PathBuf, PathBuf, Capability, PathBuf)> {
-    let host_path = path.to_path_buf();
+    validate_environment_share_path(path)?;
+    let host_path = real_spelling(path);
     validate_environment_share_path(&host_path)?;
     check_reserved_path_by_identity(&host_path, is_write, provider, policy)?;
 
@@ -288,12 +317,14 @@ fn resolve_abs_share(
         ));
     }
 
+    // The environment sees the directory under the path that was asked for.
+    let path = path.to_path_buf();
     let wire_grant = if is_write {
-        RuntimeCapability::FsWrite(host_path.clone()).to_wire()
+        RuntimeCapability::FsWrite(path.clone()).to_wire()
     } else {
-        RuntimeCapability::FsRead(host_path.clone()).to_wire()
+        RuntimeCapability::FsRead(path.clone()).to_wire()
     };
-    Ok((host_path.clone(), host_path.clone(), wire_grant, host_path))
+    Ok((host_path, path.clone(), wire_grant, path))
 }
 
 fn resolve_ws_share(

@@ -664,12 +664,17 @@ impl std::fmt::Display for RuntimeCapability {
 #[derive(Debug, Clone, Default)]
 pub struct CapabilitySet {
     grants: Vec<RuntimeCapability>,
+    /// The filesystem paths already went through [`CapabilitySet::resolve_fs_paths`].
+    fs_paths_resolved: bool,
 }
 
 impl CapabilitySet {
     /// Create a `CapabilitySet` from a pre-parsed list of grants.
     pub fn new(grants: Vec<RuntimeCapability>) -> Self {
-        Self { grants }
+        Self {
+            grants,
+            fs_paths_resolved: false,
+        }
     }
 
     /// Parse wire-format [`axp_proto::Capability`] values under the lenient `0.2.0` rules.
@@ -683,7 +688,7 @@ impl CapabilitySet {
             .iter()
             .map(RuntimeCapability::parse)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { grants })
+        Ok(Self::new(grants))
     }
 
     /// Parse a slice of wire-format [`axp_proto::Capability`] values under
@@ -712,7 +717,7 @@ impl CapabilitySet {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Self { grants })
+        Ok(Self::new(grants))
     }
 
     /// The ordered list of grants held by this set.
@@ -778,7 +783,60 @@ impl CapabilitySet {
                 other => resolved.push(other.clone()),
             }
         }
-        Ok(Self { grants: resolved })
+        Ok(Self {
+            grants: resolved,
+            fs_paths_resolved: self.fs_paths_resolved,
+        })
+    }
+
+    /// Replace the path of each absolute `fs.read` / `fs.write` grant with its real path.
+    ///
+    /// [`permits`](Self::permits) compares paths as text, so a grant must name the
+    /// real location before it is checked and stored. Parts of a path that do not
+    /// exist yet are kept as written. The order and number of grants do not change.
+    ///
+    /// The paths are resolved once: on a set that is already resolved this does
+    /// nothing. Resolving again after a check could follow a link that was created
+    /// in between. For the same reason, never call it on the stored grants of a
+    /// running or restored session.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidGrant`] when a path cannot be resolved, for example because
+    /// it goes through a dangling link. The error names the grant in the form
+    /// [`wire_capability_for`] gives it, not the target of a link.
+    pub fn resolve_fs_paths(
+        &self,
+        workspace: Option<&Workspace>,
+        opaque_workspace: bool,
+    ) -> Result<Self> {
+        if self.fs_paths_resolved {
+            return Ok(self.clone());
+        }
+        let grants = self
+            .grants
+            .iter()
+            .map(|grant| {
+                let resolved = match grant {
+                    RuntimeCapability::FsRead(p) => {
+                        resolve_grant_path(p).map(RuntimeCapability::FsRead)
+                    }
+                    RuntimeCapability::FsWrite(p) => {
+                        resolve_grant_path(p).map(RuntimeCapability::FsWrite)
+                    }
+                    other => Ok(other.clone()),
+                };
+                resolved.map_err(|_| Error::InvalidGrant {
+                    grant: wire_capability_for(grant, workspace, opaque_workspace).0,
+                    reason: UNRESOLVABLE_PATH_REASON.to_owned(),
+                    field_path: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            grants,
+            fs_paths_resolved: true,
+        })
     }
 }
 
@@ -805,6 +863,62 @@ pub fn wire_capability_for(
         }
     }
     grant.to_wire()
+}
+
+const UNRESOLVABLE_PATH_REASON: &str = "the path cannot be resolved to a real location";
+
+/// Name the grant as the client wrote it in an [`Error::InvalidGrant`].
+pub(crate) fn with_requested_grant(err: Error, requested: &axp_proto::Capability) -> Error {
+    match err {
+        Error::InvalidGrant {
+            reason, field_path, ..
+        } => Error::InvalidGrant {
+            grant: requested.0.clone(),
+            reason,
+            field_path,
+        },
+        other => other,
+    }
+}
+
+/// The real path of a granted `path`. Parts that do not exist yet are kept as written.
+///
+/// A dangling link is an error, because its target could be created later.
+fn resolve_grant_path(path: &Path) -> std::io::Result<PathBuf> {
+    // The sandbox refuses these forms by name, so leave them for its error.
+    if !path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    #[cfg(windows)]
+    if axp_sandbox::windows::validate_grant_path_syntax(path).is_err() {
+        return Ok(path.to_path_buf());
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        match crate::workspace::canonicalize(existing) {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(existing).is_ok() {
+                    return Err(e);
+                }
+                match (existing.parent(), existing.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        missing.push(name);
+                        existing = parent;
+                    }
+                    _ => return Ok(path.to_path_buf()),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn resolve_existing_prefix_for_overlap(path: &Path) -> PathBuf {
@@ -1054,7 +1168,10 @@ pub fn expand_channel_capabilities(
             expanded.push(grant.clone());
         }
     }
-    CapabilitySet::new(expanded)
+    CapabilitySet {
+        grants: expanded,
+        fs_paths_resolved: caps.fs_paths_resolved,
+    }
 }
 
 /// Runtime availability of outbound network egress enforcement (RFC 0005 §§1, 7, 8).
@@ -3594,5 +3711,85 @@ mod tests {
                 ..
             } if grant == "fs.read" && fp == "/grants/0"
         ));
+    }
+
+    #[cfg(unix)]
+    mod fs_path_resolution {
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+
+        fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = std::fs::canonicalize(dir.path()).expect("real path");
+            for sub in ["allowed/inner", "secret"] {
+                std::fs::create_dir_all(root.join(sub)).expect("create dir");
+            }
+            (dir, root)
+        }
+
+        fn resolve(path: PathBuf) -> Result<PathBuf> {
+            let set = CapabilitySet::new(vec![RuntimeCapability::FsRead(path)])
+                .resolve_fs_paths(None, false)?;
+            match set.grants() {
+                [RuntimeCapability::FsRead(p)] => Ok(p.clone()),
+                other => panic!("one fs.read grant expected, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_grant_names_the_real_target_of_a_link() {
+            let (_dir, root) = real_tempdir();
+            let allowed = root.join("allowed");
+            symlink(root.join("secret"), allowed.join("last")).expect("link");
+            symlink(allowed.join("last"), allowed.join("chain")).expect("link");
+            symlink("../secret", allowed.join("relative")).expect("link");
+            symlink("inner", allowed.join("inside")).expect("link");
+
+            for (path, real) in [
+                ("last", "secret"),
+                ("chain", "secret"),
+                ("relative", "secret"),
+                ("last/new/file", "secret/new/file"),
+                ("inside", "allowed/inner"),
+                ("inner", "allowed/inner"),
+                ("new/file", "allowed/new/file"),
+            ] {
+                let got = resolve(allowed.join(path)).expect("resolves");
+                assert_eq!(got, root.join(real), "{path}");
+            }
+        }
+
+        #[test]
+        fn a_grant_through_a_dangling_link_is_refused() {
+            let (_dir, root) = real_tempdir();
+            let link = root.join("allowed/dangling");
+            symlink(root.join("missing"), &link).expect("link");
+            for path in [link.clone(), link.join("file")] {
+                let err = resolve(path.clone()).expect_err("a dangling link must be refused");
+                assert!(matches!(err, Error::InvalidGrant { .. }), "{err:?}");
+                assert!(!err.to_string().contains("missing"), "{err}");
+            }
+        }
+
+        #[test]
+        fn a_resolved_set_does_not_follow_a_link_created_later() {
+            let (_dir, root) = real_tempdir();
+            let path = root.join("allowed/later");
+            let first = CapabilitySet::new(vec![
+                RuntimeCapability::PtyOpen,
+                RuntimeCapability::FsWrite(path.clone()),
+            ])
+            .resolve_fs_paths(None, false)
+            .expect("resolves");
+            symlink(root.join("secret"), &path).expect("link");
+
+            let again = expand_channel_capabilities(&first, true)
+                .resolve_workspace(None)
+                .expect("no workspace grants")
+                .resolve_fs_paths(None, false)
+                .expect("already resolved");
+            assert!(again.grants().contains(&RuntimeCapability::FsWrite(path)));
+        }
     }
 }

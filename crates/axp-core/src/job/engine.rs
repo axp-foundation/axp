@@ -1522,7 +1522,10 @@ impl JobEngine {
                     ),
                 });
             }
-            let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(workspace)?;
+            let resolved = CapabilitySet::new(vec![rc])
+                .resolve_workspace(workspace)?
+                .resolve_fs_paths(None, false)
+                .map_err(|e| crate::capability::with_requested_grant(e, wire_cap))?;
             for cap in resolved.grants() {
                 if !session_caps.permits(cap) {
                     return Err(Error::CapabilityDenied {
@@ -5691,6 +5694,30 @@ mod tests {
         assert!(
             matches!(status, JobStatus::Failed { ref reason, .. } if reason.contains("tool:say_hi")),
             "expected Failed(capability denied: requires `tool:say_hi`), got {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_level_grant_is_checked_by_its_real_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        std::os::unix::fs::symlink(outside.path(), ws.root().join("out")).expect("link");
+        let session_caps =
+            CapabilitySet::new(vec![RuntimeCapability::FsWrite(ws.root().to_path_buf())]);
+        let engine = JobEngine::new(
+            SessionStore::new(),
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+        let grant = Capability("fs.write($workspace/out)".into());
+        let err = engine
+            .validate_job_capabilities(std::slice::from_ref(&grant), &session_caps, Some(&ws))
+            .expect_err("a link that leaves the session's grant must be denied");
+        assert!(
+            matches!(&err, Error::CapabilityDenied { required } if *required == grant.0),
+            "{err:?}"
         );
     }
 

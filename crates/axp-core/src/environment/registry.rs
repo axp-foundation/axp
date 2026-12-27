@@ -41,6 +41,7 @@ use super::provider::{
 };
 use super::shares::{
     ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares_with_policy,
+    template_max_capabilities,
 };
 use super::state::{
     ENVIRONMENT_STATE_CONTENT_TYPE, EnvironmentStateProvider, EnvironmentStateSource,
@@ -1050,10 +1051,7 @@ impl EnvironmentRegistry {
         }
 
         // Rule 5: template max_capabilities covers each requested grant.
-        let max_caps = CapabilitySet::from_wire_strict_indexed(
-            &tpl_cfg.max_capabilities,
-            "/max_capabilities",
-        )?;
+        let max_caps = template_max_capabilities(&tpl_cfg.max_capabilities)?;
         let uncovered_policy =
             check_grants_cover_environment(&max_caps, None, &pinned.resolved_grants);
         if !uncovered_policy.is_empty() {
