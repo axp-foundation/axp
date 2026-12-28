@@ -230,6 +230,8 @@ struct InProcessJobRun {
     cancel_rx: oneshot::Receiver<()>,
     pre_spawn_approval: Option<super::approval::PendingPreSpawnApproval>,
     timeout_retryable: bool,
+    /// Keeps other jobs from starting at the same `expected_revision`.
+    revision_claim: Option<Arc<()>>,
 }
 
 #[cfg(feature = "codemode")]
@@ -1682,6 +1684,12 @@ impl JobEngine {
         job: InProcessJobParams,
     ) -> Result<JobId> {
         let cancel_token = CancellationToken::new();
+        let revision_claim = req
+            .expected_revision
+            .as_deref()
+            .filter(|_| !req.dry_run)
+            .map(|expected| self.sessions.claim_revision(&req.session_id, expected))
+            .transpose()?;
         let admission = self.admit(req, &cwd.clone().unwrap_or_default(), None)?;
         let (task, cancel_rx, pending_approval) = if let Some(approval) = job.pre_spawn_approval {
             let (task, cancel_rx, pending) = self.register_awaiting_approval_job(
@@ -1738,6 +1746,7 @@ impl JobEngine {
             cancel_rx,
             pre_spawn_approval: pending_approval,
             timeout_retryable: job.timeout_retryable,
+            revision_claim,
         };
         let engine = self.clone();
         tokio::spawn(async move {
@@ -1757,6 +1766,7 @@ impl JobEngine {
             cancel_rx,
             pre_spawn_approval,
             timeout_retryable,
+            revision_claim,
         } = run;
         if let Some(pending) = pre_spawn_approval {
             if !self
@@ -1791,6 +1801,8 @@ impl JobEngine {
             dry_run,
             timeout_retryable,
         );
+        // The new revision is set, so a client that sees the end may start from it.
+        drop(revision_claim);
         self.finish_job(job_id, session_id, handle, final_status);
     }
 
@@ -2005,6 +2017,7 @@ impl JobEngine {
         let mut cancelled = false;
         let mut timed_out = false;
         let mut overflowed = false;
+        let mut exited = None;
         let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> =
             self.job_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
@@ -2016,7 +2029,7 @@ impl JobEngine {
             tokio::select! {
                 biased;
 
-                res = (&mut cancel_rx), if !cancelled => {
+                res = (&mut cancel_rx), if !cancelled && exited.is_none() => {
                     // Either an explicit cancel or the sender was dropped; treat
                     // both as a one-shot trigger and stop listening afterwards.
                     let _ = res;
@@ -2037,6 +2050,16 @@ impl JobEngine {
                     out_done = true;
                     err_done = true;
                     drain_sleep = None;
+                }
+
+                res = child.wait(), if exited.is_none() && !cancelled && !timed_out => {
+                    exited = Some(res);
+                    timeout_sleep = None;
+                    // The job ends with its first process. A background process that
+                    // inherited a pipe would keep it open, so end the group now and read
+                    // what the pipes still hold.
+                    pg_guard.kill_now();
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
                 }
 
                 n = read_into(&mut stdout, &mut buf_out), if !out_done => {
@@ -2095,8 +2118,7 @@ impl JobEngine {
         // redirected its own stdio (`exec >file 2>&1`) and still be running. Unless it was
         // already killed, keep waiting for its exit while still honouring cancellation and
         // the job timeout.
-        let mut exited = None;
-        if !(cancelled || timed_out || overflowed) {
+        if exited.is_none() && !(cancelled || timed_out || overflowed) {
             enum AfterEof {
                 Exited(std::io::Result<std::process::ExitStatus>),
                 Cancelled,
@@ -2114,7 +2136,11 @@ impl JobEngine {
                 }
             };
             match after_eof {
-                AfterEof::Exited(res) => exited = Some(res),
+                AfterEof::Exited(res) => {
+                    exited = Some(res);
+                    // As above: background processes end with the job.
+                    pg_guard.kill_now();
+                }
                 AfterEof::Cancelled => {
                     cancelled = true;
                     kill_child_tree(&mut child, &pg_guard);
@@ -5554,6 +5580,22 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
+    async fn background_process_does_not_keep_the_job_running() {
+        let h = harness();
+        let req = command_req(&h.session_id, "sleep 30 & echo hi; exit 3");
+        let id = h.engine.start(&req).await.expect("start");
+        assert_eq!(
+            poll_terminal(&h.engine, &id).await,
+            JobStatus::Exited { code: 3 }
+        );
+        assert_eq!(
+            collected_bytes(&h.engine, &id, LogStream::Stdout),
+            b"hi\n".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn cancel_kills_grandchild_holding_stdout() {
         let h = harness();
         let req = command_req(&h.session_id, "sleep 30 & wait");
@@ -7880,6 +7922,58 @@ mod tests {
             .current_revision
             .clone();
         assert_eq!(session_rev_after_live.as_deref(), Some("rev_live"));
+    }
+
+    #[tokio::test]
+    async fn one_job_at_a_time_starts_from_an_expected_revision() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wait = Arc::clone(&release);
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "edit",
+                "Change the state",
+                "edit(): object",
+                serde_json::json!({"type": "object"}),
+                move |_params, _ctx| {
+                    let wait = Arc::clone(&wait);
+                    Box::pin(async move {
+                        wait.notified().await;
+                        Ok(InProcessOutput::json(&serde_json::json!({}))?.with_revision("rev_2"))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("edit".into())]),
+            true,
+            provider,
+        );
+        h.engine
+            .sessions
+            .set_current_revision(&h.session_id, Some("rev_1".into()))
+            .expect("set revision");
+        let mut req = capability_req(&h.session_id, "edit");
+        req.expected_revision = Some("rev_1".into());
+
+        let first = h.engine.start(&req).await.expect("first edit starts");
+        assert!(matches!(
+            h.engine.start(&req).await,
+            Err(Error::RevisionConflict { .. })
+        ));
+        release.notify_one();
+        assert_eq!(
+            poll_terminal(&h.engine, &first).await,
+            JobStatus::Exited { code: 0 }
+        );
+
+        req.expected_revision = Some("rev_2".into());
+        let next = h.engine.start(&req).await.expect("next edit starts");
+        release.notify_one();
+        assert_eq!(
+            poll_terminal(&h.engine, &next).await,
+            JobStatus::Exited { code: 0 }
+        );
     }
 
     #[tokio::test]

@@ -313,7 +313,7 @@ Jobs gated by `requires_approval` or `axp serve --approve <CAP>` pause in `await
 | -32002 | `DENIED` | The session lacks the grant or policy permission that the call requires. |
 | -32003 | `NOT_IMPLEMENTED` | The runtime does not implement the requested feature. |
 | -32004 | `UNAUTHORIZED` | The session is unknown, expired, or closing, or the `cap_token` is wrong. |
-| -32005 | `CONFLICT` | The `expected_revision`, `replay_gap` (`earliest_seq`, `latest_seq`), `idempotency_conflict`, or resource state conflicts. |
+| -32005 | `CONFLICT` | The `expected_revision` (the session is at another revision, or another tool job that started from this revision still runs), `replay_gap` (`earliest_seq`, `latest_seq`), `idempotency_conflict`, or resource state conflicts. |
 
 JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`). `schemas/v1.0/error-reasons.json` is the catalog of every `details.reason` that the server emits. Only a reason in the catalog is a promise. Each entry in `reasons` has:
 
