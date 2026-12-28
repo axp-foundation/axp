@@ -8,6 +8,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::OnceLock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 use crate::EnforcementTier;
@@ -194,6 +196,11 @@ pub async fn probe_egress(tier: EnforcementTier) -> bool {
                         eprintln!(
                             "axp-sandbox: probe_egress(KernelLsm) failed: timed out after 5s"
                         );
+                        // The host may only be busy, so the next call tries again.
+                        static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+                        if TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1 < MAX_PROBE_TIMEOUTS {
+                            return false;
+                        }
                         false
                     }
                 };
@@ -235,6 +242,11 @@ pub async fn probe_egress(tier: EnforcementTier) -> bool {
                         eprintln!(
                             "axp-sandbox: probe_egress(ProcessToken) failed: timed out after 5s"
                         );
+                        // The host may only be busy, so the next call tries again.
+                        static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+                        if TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1 < MAX_PROBE_TIMEOUTS {
+                            return false;
+                        }
                         false
                     }
                 };
@@ -250,6 +262,9 @@ pub async fn probe_egress(tier: EnforcementTier) -> bool {
     }
 }
 
+/// After this many timeouts the egress probe counts as failed for good.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_PROBE_TIMEOUTS: u32 = 3;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROBE_ENV_KEY: &str = "AXP_SANDBOX_EGRESS_PROBE";
 #[cfg(target_os = "linux")]
