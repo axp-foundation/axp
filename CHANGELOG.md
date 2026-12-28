@@ -342,8 +342,8 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.5...HEAD
-[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.5
+[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.7...HEAD
+[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.7
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0
