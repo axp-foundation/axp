@@ -74,6 +74,8 @@ pub struct Session {
     pub opaque_workspace: bool,
     /// Current workspace/project revision updated by mutating capabilities.
     pub current_revision: Option<String>,
+    /// Alive while a job that named the current revision as its `expected_revision` runs.
+    revision_claim: std::sync::Weak<()>,
     /// Optional parent session identifier when created via `session.delegate`.
     pub parent_session_id: Option<SessionId>,
     /// Optional wall-clock expiration timestamp after which the session is invalid.
@@ -127,6 +129,7 @@ impl Session {
             resources: Vec::new(),
             opaque_workspace: false,
             current_revision: None,
+            revision_claim: std::sync::Weak::new(),
             parent_session_id: None,
             expires_at: None,
             idle_timeout: None,
@@ -731,6 +734,34 @@ impl SessionStore {
                 record.id.as_str()
             ));
         }
+    }
+
+    /// Claims revision `expected` for one job that may change it. The claim ends when the
+    /// returned value is dropped.
+    ///
+    /// Two jobs that start from the same revision would otherwise both pass the check, and
+    /// the second would overwrite the work of the first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RevisionConflict`] if the session is at another revision, or if
+    /// another job holds the claim.
+    pub(crate) fn claim_revision(&self, id: &SessionId, expected: &str) -> Result<Arc<()>> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
+        let mut session = handle.write().unwrap_or_else(|p| p.into_inner());
+        if session.current_revision.as_deref() != Some(expected)
+            || session.revision_claim.strong_count() > 0
+        {
+            return Err(Error::RevisionConflict {
+                expected: expected.to_owned(),
+                current: session.current_revision.clone(),
+            });
+        }
+        let claim = Arc::new(());
+        session.revision_claim = Arc::downgrade(&claim);
+        Ok(claim)
     }
 
     /// Set a session's current workspace revision and store it.
