@@ -713,28 +713,9 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
     };
 
     let target_path = profile_path(profile_name.as_deref())?;
-    let replaced_session_id = if let Ok(raw) = fs::read(&target_path)
-        && let Ok(old) = serde_json::from_slice::<SavedProfile>(&raw)
-    {
-        let old_id = old.session_id.clone();
-        if old_id != session.session_id.0
-            && let Ok(builder) = Client::builder(&old.url)
-            && let Ok(old_client) = builder.timeout(std::time::Duration::from_secs(2)).build()
-        {
-            if let Some(ver) = &old.protocol_version {
-                old_client.register_session_version(&SessionId(old.session_id.clone()), ver);
-            }
-            let _ = old_client
-                .close_session(&SessionCloseRequest::new(
-                    SessionId(old.session_id),
-                    old.cap_token,
-                ))
-                .await;
-        }
-        Some(old_id)
-    } else {
-        None
-    };
+    let old_profile = fs::read(&target_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<SavedProfile>(&raw).ok());
 
     let profile = SavedProfile {
         url: url.clone(),
@@ -747,6 +728,24 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         capabilities: caps,
     };
     save_profile(&profile, profile_name.as_deref())?;
+
+    // Close the old session only now: if the new profile cannot be saved, the old one still works.
+    let replaced_session_id = old_profile.as_ref().map(|old| old.session_id.clone());
+    if let Some(old) = old_profile
+        && old.session_id != session.session_id.0
+        && let Ok(builder) = Client::builder(&old.url)
+        && let Ok(old_client) = builder.timeout(std::time::Duration::from_secs(2)).build()
+    {
+        if let Some(ver) = &old.protocol_version {
+            old_client.register_session_version(&SessionId(old.session_id.clone()), ver);
+        }
+        let _ = old_client
+            .close_session(&SessionCloseRequest::new(
+                SessionId(old.session_id),
+                old.cap_token,
+            ))
+            .await;
+    }
 
     if args.json {
         let mut payload = serde_json::json!({
@@ -1171,9 +1170,10 @@ async fn stream_and_render_job(
         while let Some(frame) = stream.next_event().await? {
             match frame {
                 JobEventFrame::Log { data, .. } => {
-                    if let Ok(bytes) = STANDARD.decode(&data) {
-                        logs.extend_from_slice(&bytes);
-                    }
+                    let bytes = STANDARD
+                        .decode(&data)
+                        .map_err(|e| format!("job {} sent unreadable output: {e}", job_id.0))?;
+                    logs.extend_from_slice(&bytes);
                 }
                 JobEventFrame::Result { value, .. } => {
                     result_value = Some(value);
