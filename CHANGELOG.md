@@ -56,6 +56,13 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- A command that starts a program in the background now ends when the command itself ends, and the background program ends with it. Before, the command could wait until it timed out.
+- When two changes start from the same version of a project at the same time, only the first is accepted. The second is told that there is a conflict.
+- `axp connect` keeps the old connection working when the new one cannot be saved.
+- `axp run` now reports an error instead of leaving out output that it cannot read.
+- A slow start of the server no longer turns off network access for jobs until the next restart.
+- The folder for virtual machine files is refused when another user of the computer created it.
+- The security guide now explains that jobs can stop other programs of the same user on Linux versions before 6.12.
 - Closing a shared session early now frees its memory right away.
 - MCP clients can no longer use features that are turned off for their session.
 - A client that falls behind on live updates is now told to catch up instead of silently missing changes.

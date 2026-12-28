@@ -401,7 +401,7 @@ impl PtyHandle {
         let handoff = policy.apply(&mut cmd)?;
         on_handoff(&mut cmd, &handoff);
 
-        let child = cmd.spawn().map_err(|e| SandboxError::Apply {
+        let mut child = cmd.spawn().map_err(|e| SandboxError::Apply {
             reason: format!(
                 "failed to spawn PTY child: {}",
                 handoff.describe_spawn_error(&e)
@@ -411,21 +411,24 @@ impl PtyHandle {
         // immediately after spawn.
         drop(cmd);
 
-        let raw_pid = child.id().ok_or_else(|| SandboxError::Apply {
-            reason: "spawned PTY child has no pid".into(),
-        })?;
-        let pgid = libc::pid_t::try_from(raw_pid).map_err(|_| SandboxError::Apply {
-            reason: format!("spawned PTY child pid out of range: {raw_pid}"),
-        })?;
-        if pgid <= 1 {
-            return Err(SandboxError::Apply {
-                reason: format!("unexpected PTY child pgid: {pgid}"),
+        let opened = child
+            .id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|pgid| *pgid > 1)
+            .ok_or_else(|| "spawned PTY child has no usable pid".to_owned())
+            .and_then(|pgid| {
+                OwnedAsyncFd::new(master)
+                    .map(|master| (master, pgid))
+                    .map_err(|e| format!("failed to register PTY master with tokio reactor: {e}"))
             });
-        }
-
-        let master = OwnedAsyncFd::new(master).map_err(|e| SandboxError::Apply {
-            reason: format!("failed to register PTY master with tokio reactor: {e}"),
-        })?;
+        let (master, pgid) = match opened {
+            Ok(opened) => opened,
+            Err(reason) => {
+                // Nobody would hold the child, so it must not keep running.
+                let _ = child.start_kill();
+                return Err(SandboxError::Apply { reason });
+            }
+        };
 
         Ok((
             Self {

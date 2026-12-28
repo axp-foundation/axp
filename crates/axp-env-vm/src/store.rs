@@ -128,6 +128,35 @@ pub fn active_kit_sha256_for_arch(arch: &str, override_sha256: Option<&str>) -> 
     })
 }
 
+/// Refuses a state root that another user created, such as a planted directory or link in
+/// the shared temporary directory.
+fn refuse_foreign_state_root(state_root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = crate::sys::effective_uid();
+        for metadata in [
+            std::fs::symlink_metadata(state_root),
+            std::fs::metadata(state_root),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if metadata.uid() != me {
+                return Err(Error::ExecutionFailed {
+                    reason: format!(
+                        "store directory `{}` belongs to another user",
+                        state_root.display()
+                    ),
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = state_root;
+    Ok(())
+}
+
 /// Manages `<state_root>/store/{images,kits/<arch>}` (RFC 0008 §§3–4).
 #[derive(Debug, Clone)]
 pub struct VmStore {
@@ -152,6 +181,7 @@ impl VmStore {
             });
         }
 
+        refuse_foreign_state_root(&state_root)?;
         let store = Self { state_root, arch };
         for dir in [
             store.state_root.as_path(),
@@ -1266,6 +1296,18 @@ mod tests {
         let tar_path = dir.join("kit.tar");
         std::fs::write(&tar_path, tar_bytes).unwrap();
         (tar_path, sums_hash, manifest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_root_of_another_user_is_refused() {
+        let own = tempfile::tempdir().expect("tempdir");
+        assert!(refuse_foreign_state_root(own.path()).is_ok());
+        assert!(refuse_foreign_state_root(&own.path().join("new")).is_ok());
+        // `/` belongs to root, so this says nothing when the test runs as root.
+        if crate::sys::effective_uid() != 0 {
+            assert!(refuse_foreign_state_root(Path::new("/")).is_err());
+        }
     }
 
     #[test]

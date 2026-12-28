@@ -291,6 +291,13 @@ pub fn sync_file_stable(file: &File) -> io::Result<()> {
     }
 }
 
+/// The effective user id of this process.
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Restrict directory permissions to owner-only (`0700` on Unix; on Windows a protected DACL
 /// for the current user and `SYSTEM`, which the Hyper-V compute service runs as).
 pub fn set_owner_only_dir(path: &Path) -> io::Result<()> {
