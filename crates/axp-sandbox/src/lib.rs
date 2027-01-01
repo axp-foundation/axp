@@ -33,6 +33,8 @@
 //! - `fds` `pre_exec` hook: marks descriptors above 2 close-on-exec with
 //!   `close_range(2)` (Linux) or `fcntl(2)`, and reads `RLIMIT_NOFILE` in the
 //!   parent with `libc::getrlimit`.
+//! - `signals` `pre_exec` hook: restores default dispositions with
+//!   `libc::signal`.
 //! - `process::kill_process_group`: calls `libc::kill` on a validated negative
 //!   `pid_t` (`<= -2`).
 //! - `pty` (Unix): allocates a PTY pair (`libc::openpty`), configures
@@ -71,6 +73,8 @@ pub mod pty;
 #[cfg(target_os = "linux")]
 mod seccomp;
 pub mod share;
+#[cfg(unix)]
+mod signals;
 pub mod windows;
 
 #[cfg(unix)]
