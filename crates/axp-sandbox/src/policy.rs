@@ -299,7 +299,9 @@ impl SandboxPolicy {
     /// Apply this policy to a child command before it is spawned.
     ///
     /// On Unix, every tier first installs a `pre_exec` hook that marks every
-    /// descriptor above 2 close-on-exec, so the child starts with stdio only.
+    /// descriptor above 2 close-on-exec, so the child starts with stdio only,
+    /// and one that restores the default disposition of the signals the AXP
+    /// process may ignore.
     ///
     /// - `DevNone` -> no further enforcement, `Ok(EgressHandoff::none())`.
     /// - `KernelLsm` -> on Linux, installs Landlock filesystem enforcement
@@ -314,7 +316,10 @@ impl SandboxPolicy {
     /// - `Container` -> `Err(Unavailable)` (not yet implemented on this backend).
     pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<EgressHandoff, SandboxError> {
         #[cfg(unix)]
-        crate::fds::install_cloexec_hook(cmd)?;
+        {
+            crate::fds::install_cloexec_hook(cmd)?;
+            crate::signals::install_default_signals_hook(cmd);
+        }
         match self.tier {
             EnforcementTier::DevNone => Ok(EgressHandoff::none()),
             EnforcementTier::KernelLsm => {
@@ -400,6 +405,7 @@ impl SandboxPolicy {
         port: Option<u16>,
     ) -> Result<(), SandboxError> {
         crate::fds::install_cloexec_hook(cmd)?;
+        crate::signals::install_default_signals_hook(cmd);
         match self.tier {
             EnforcementTier::DevNone => Ok(()),
             EnforcementTier::ProcessToken => crate::macos::enforce(self, cmd, port, None),
