@@ -11,7 +11,7 @@ use axp_client::{ChannelFrame, Client};
 use axp_proto::{
     ChannelCloseReason, ChannelControlFrame, ChannelDirection, ChannelId, ChannelRole,
     ChannelState, ChannelStatusResponse, JobId, JobStatusProto, JobStatusResponse,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, TerminalSignal,
 };
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -71,10 +71,22 @@ impl Host {
     }
 
     async fn start(&self, window_secs: u64, extra: &[&str]) -> Server {
+        self.start_from(std::process::Command::new(&self.exe), window_secs, extra)
+            .await
+    }
+
+    /// Start the server with `command`, which runs the binary on the arguments
+    /// added here.
+    async fn start_from(
+        &self,
+        mut command: std::process::Command,
+        window_secs: u64,
+        extra: &[&str],
+    ) -> Server {
         let socket = self.path("axp.sock");
         let _ = std::fs::remove_file(&socket);
         let log = std::fs::File::create(self.path("server.log")).expect("server log");
-        let mut child = std::process::Command::new(&self.exe)
+        let mut child = command
             .arg("serve")
             .arg("--allow-dev-none")
             .arg("--socket")
@@ -812,6 +824,45 @@ async fn terminal_that_exits_with_no_server_keeps_its_output_and_exit() {
         .await;
     terminal.until_output("LAST").await;
     assert!(terminal.output.contains("START"));
+}
+
+/// `nohup` starts a server with `SIGHUP` ignored, and `&` in a script starts
+/// one with `SIGQUIT` ignored. Its terminals must still take both signals.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_takes_the_signals_its_server_ignores() {
+    let host = Host::new();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\""])
+        .arg(&host.exe);
+    let server = host.start_from(command, 60, &[]).await;
+    let session = server.open(&host).await;
+    let script = "ulimit -c 0; echo START; while :; do sleep 0.1; done";
+    let mut ignored = Vec::new();
+    for (signal, name) in [(TerminalSignal::Hup, "HUP"), (TerminalSignal::Quit, "QUIT")] {
+        let channel = server.open_terminal(&session, script).await;
+        let mut terminal = server
+            .attach(&session, &channel, ChannelRole::Control)
+            .await;
+        terminal.until_output("START").await;
+        terminal
+            .conn
+            .send_signal(0, signal)
+            .await
+            .expect("send the signal");
+        let deadline = Instant::now() + WAIT;
+        while server.channel(&session, &channel).await.state != ChannelState::Closed {
+            if Instant::now() >= deadline {
+                ignored.push(name);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert!(
+        ignored.is_empty(),
+        "signals that did not end a terminal: {ignored:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
