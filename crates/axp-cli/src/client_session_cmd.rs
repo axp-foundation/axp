@@ -1,5 +1,6 @@
 //! CLI subcommands for `discover`, `session` (`info`, `audit`, `delegate`), and `describe-batch`.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use axp_client::Client;
