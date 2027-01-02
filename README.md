@@ -112,6 +112,25 @@ cargo add axp-client@1.0.0-beta.7                              # client
 
 `axp-proto`, `axp-client` and `axp-cli` follow Cargo SemVer from `1.0.0`. The other crates stay on `0.x`, and a breaking change raises their minor version. A release tag `vX.Y.Z` sets the version of the first three. The changelog of each release names the version of the others.
 
+### Agent skills
+
+Reusable agent skills for AXP live in [axp-skills](https://github.com/axp-foundation/axp-skills).
+
+Install `axp-cli` and the minimal starter skills (`axp-explore`, `axp-operate`):
+
+```bash
+cargo install axp-cli --version 1.0.0-beta.7
+npx skills add axp-foundation/axp-skills --skill axp-explore --skill axp-operate
+```
+
+For app builders, also install `axp-prototype` and `axp-grill`:
+
+```bash
+npx skills add axp-foundation/axp-skills --skill axp-prototype --skill axp-grill
+```
+
+See the [setup guide](https://github.com/axp-foundation/axp-skills/blob/main/docs/setup.md) to install `axp` CLI and starter skills, run a first end-to-end session, and resolve common errors.
+
 ## Quick start
 
 This example runs on Linux with Landlock, and needs `curl` and `jq`. On macOS, use `"sandbox_tier":"process-token"`. On macOS the socket is `$HOME/Library/Application Support/axp/run/axp.sock`.
