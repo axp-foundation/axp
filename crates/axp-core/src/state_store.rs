@@ -8,18 +8,75 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_proto::{
-    HOST_PRESENCE_URI, HostPresence, SessionId, StateChangeEvent, StateChangeKind, StateEntry,
-    StateSummary,
+    EnforcementTier, HOST_PRESENCE_URI, HostPresence, NegotiatedProfile, ResourceRef, SessionId,
+    StateChangeEvent, StateChangeKind, StateEntry, StateSummary,
 };
 use tokio::sync::Notify;
 
-use crate::{Error, Result, SessionStore};
+use crate::{CapabilitySet, Error, Result, Session, SessionStore};
 
 /// Default maximum number of [`StateChangeEvent`] entries retained in the replay ring buffer.
 pub const DEFAULT_STATE_EVENT_CAPACITY: usize = 1024;
 
 /// Dynamic URI access filter applied to [`StateEventStream`] notifications.
 pub type StateUriFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Read-only snapshot of a session's identity and policy context passed to
+/// [`StateAccessAuthorizer::can_access`].
+#[derive(Debug, Clone)]
+pub struct SessionStateContext {
+    /// Identifier of the session requesting state access.
+    pub session_id: SessionId,
+    /// Parent session identifier when created via `session.delegate`.
+    pub parent_session_id: Option<SessionId>,
+    /// Sandbox enforcement tier under which the session runs.
+    pub tier: EnforcementTier,
+    /// Capability grants held by the session.
+    pub capabilities: CapabilitySet,
+    /// Bound resource references for the session.
+    pub resources: Vec<ResourceRef>,
+    /// Bound execution environment `(environment_id, generation)`, if any.
+    pub bound_environment: Option<(String, u64)>,
+    /// Negotiated profiles keyed by profile name.
+    pub negotiated_profiles: BTreeMap<String, NegotiatedProfile>,
+    /// Bounded top-level `x-*` extension fields retained from `session.open`.
+    pub extensions: Arc<BTreeMap<String, serde_json::Value>>,
+}
+
+impl SessionStateContext {
+    /// Snapshot the authorization-relevant fields from a live [`Session`].
+    pub(crate) fn from_session(session: &Session) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            parent_session_id: session.parent_session_id.clone(),
+            tier: session.tier,
+            capabilities: session.capabilities.clone(),
+            resources: session.resources.clone(),
+            bound_environment: session.bound_environment.clone(),
+            negotiated_profiles: session.negotiated_profiles.clone(),
+            extensions: Arc::clone(&session.extensions),
+        }
+    }
+}
+
+/// Embedder-supplied authorization policy for application state URIs.
+///
+/// Built-in channel (`state://channel/...`) and environment (`state://environment/...`)
+/// isolation checks always run before this authorizer. Returning `true` cannot widen
+/// built-in access rules; returning `false` further restricts access.
+pub trait StateAccessAuthorizer: Send + Sync {
+    /// Return `true` if `session` can access the state resource at `uri`.
+    fn can_access(&self, session: &SessionStateContext, uri: &str) -> bool;
+}
+
+impl<F> StateAccessAuthorizer for F
+where
+    F: Fn(&SessionStateContext, &str) -> bool + Send + Sync,
+{
+    fn can_access(&self, session: &SessionStateContext, uri: &str) -> bool {
+        self(session, uri)
+    }
+}
 
 /// On-demand provider for host state URIs.
 ///

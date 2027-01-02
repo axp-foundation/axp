@@ -139,7 +139,8 @@ pub use session::{
 };
 pub use session_audit::{DEFAULT_MAX_AUDIT_BYTES, MAX_AUDIT_FIELD_BYTES};
 pub use state_store::{
-    DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider, StateUriFilter,
+    DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, SessionStateContext, StateAccessAuthorizer,
+    StateEventStream, StateProvider, StateUriFilter,
 };
 pub use windows_host::{
     WindowsHostConfig, configure_windows_host, set_windows_reserved_extra_dirs,

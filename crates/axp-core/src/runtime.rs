@@ -27,8 +27,8 @@ use crate::{
     ArtifactStore, AuditEvent, BoundEnvironmentContext, CHANNEL_STATE_URI_PREFIX, CapToken,
     CapabilitySet, ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore,
     JobEngine, JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result,
-    RuntimeCapability, SessionOptions, SessionStore, StateUriFilter, TerminalScreenStore,
-    Workspace, builtin_registry,
+    RuntimeCapability, SessionOptions, SessionStateContext, SessionStore, StateAccessAuthorizer,
+    StateUriFilter, TerminalScreenStore, Workspace, builtin_registry,
     environment::{
         ENVIRONMENT_STATE_URI_PREFIX, EnvironmentPolicy, EnvironmentRegistry, parse_environment_uri,
     },
@@ -253,6 +253,7 @@ pub struct AxpRuntime {
     registry: Arc<RwLock<ProviderRegistry>>,
     artifacts: ArtifactStore,
     state: HostStateStore,
+    state_authorizer: Arc<RwLock<Option<Arc<dyn StateAccessAuthorizer>>>>,
     channels: ChannelRegistry,
     environments: EnvironmentRegistry,
     terminal_screens: Arc<TerminalScreenStore>,
@@ -398,6 +399,7 @@ impl AxpRuntime {
             registry,
             artifacts,
             state,
+            state_authorizer: Arc::new(RwLock::new(None)),
             channels,
             environments,
             terminal_screens,
@@ -715,6 +717,27 @@ impl AxpRuntime {
     /// Borrow the runtime's [`HostStateStore`].
     pub fn state(&self) -> &HostStateStore {
         &self.state
+    }
+
+    /// Configure an application state authorization policy (builder form).
+    ///
+    /// Built-in channel and environment isolation checks always run first, so
+    /// an authorizer can only further restrict state access.
+    #[must_use]
+    pub fn with_state_authorizer(self, authorizer: Arc<dyn StateAccessAuthorizer>) -> Self {
+        self.set_state_authorizer(Some(authorizer));
+        self
+    }
+
+    /// Replace or clear the runtime's application state authorization policy.
+    ///
+    /// Built-in channel and environment isolation checks always run first, so
+    /// an authorizer can only further restrict state access.
+    pub fn set_state_authorizer(&self, authorizer: Option<Arc<dyn StateAccessAuthorizer>>) {
+        *self
+            .state_authorizer
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = authorizer;
     }
 
     /// Borrow the monotonic session-id counter.
@@ -1441,22 +1464,20 @@ impl AxpRuntime {
         )
     }
 
-    fn can_access_channel_state(&self, session_id: &SessionId, uri: &str) -> bool {
-        can_access_state_in(
-            &self.channels,
-            &self.environments,
-            &self.sessions,
-            session_id,
-            uri,
-        )
-    }
-
     fn state_uri_filter_for_session(&self, session_id: SessionId) -> StateUriFilter {
         let channels = self.channels.clone();
         let environments = self.environments.clone();
         let sessions = self.sessions.clone();
+        let state_authorizer = Arc::clone(&self.state_authorizer);
         Arc::new(move |uri: &str| {
-            can_access_state_in(&channels, &environments, &sessions, &session_id, uri)
+            can_access_state_in(
+                &channels,
+                &environments,
+                &sessions,
+                &state_authorizer,
+                &session_id,
+                uri,
+            )
         })
     }
 
@@ -1467,12 +1488,29 @@ impl AxpRuntime {
         prefix: Option<&str>,
     ) -> Result<StateListResponse> {
         let session = self.active_session(session_id)?;
-        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
+        let authorizer = snapshot_state_authorizer(&self.state_authorizer);
+        let (is_v1, ctx) = {
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            let ctx = authorizer
+                .as_ref()
+                .map(|_| SessionStateContext::from_session(&guard));
+            (guard.is_v1(), ctx)
+        };
         let entries: Vec<_> = self
             .state
             .list(prefix)
             .into_iter()
-            .filter(|entry| self.can_access_channel_state(session_id, &entry.uri))
+            .filter(|entry| {
+                can_access_state_with_context(
+                    &self.channels,
+                    &self.environments,
+                    &self.sessions,
+                    session_id,
+                    &entry.uri,
+                    authorizer.as_deref(),
+                    ctx.as_ref(),
+                )
+            })
             .collect();
         if is_v1 {
             for entry in &entries {
@@ -1533,8 +1571,23 @@ impl AxpRuntime {
     /// Read one host state entry by `uri` for an active session.
     pub fn read_state(&self, session_id: &SessionId, uri: &str) -> Result<StateReadResponse> {
         let session = self.active_session(session_id)?;
-        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
-        if !self.can_access_channel_state(session_id, uri) {
+        let authorizer = snapshot_state_authorizer(&self.state_authorizer);
+        let (is_v1, ctx) = {
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            let ctx = authorizer
+                .as_ref()
+                .map(|_| SessionStateContext::from_session(&guard));
+            (guard.is_v1(), ctx)
+        };
+        if !can_access_state_with_context(
+            &self.channels,
+            &self.environments,
+            &self.sessions,
+            session_id,
+            uri,
+            authorizer.as_deref(),
+            ctx.as_ref(),
+        ) {
             return Err(Error::StateNotFound {
                 uri: uri.to_owned(),
             });
@@ -1567,7 +1620,14 @@ impl AxpRuntime {
         uris: &[String],
     ) -> Result<StateReadBatchResponse> {
         let session = self.active_session(session_id)?;
-        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
+        let authorizer = snapshot_state_authorizer(&self.state_authorizer);
+        let (is_v1, ctx) = {
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            let ctx = authorizer
+                .as_ref()
+                .map(|_| SessionStateContext::from_session(&guard));
+            (guard.is_v1(), ctx)
+        };
         if uris.len() > MAX_STATE_READ_BATCH_URIS {
             return Err(Error::InvalidParams {
                 reason: format!(
@@ -1576,14 +1636,26 @@ impl AxpRuntime {
                 ),
             });
         }
-        let mut entries = BTreeMap::new();
+        let mut seen = HashSet::with_capacity(uris.len());
+        let mut unique_uris = Vec::with_capacity(uris.len());
         for uri in uris {
-            if entries.contains_key(uri) {
-                continue;
+            if seen.insert(uri.as_str()) {
+                if !can_access_state_with_context(
+                    &self.channels,
+                    &self.environments,
+                    &self.sessions,
+                    session_id,
+                    uri,
+                    authorizer.as_deref(),
+                    ctx.as_ref(),
+                ) {
+                    return Err(Error::StateNotFound { uri: uri.clone() });
+                }
+                unique_uris.push(uri);
             }
-            if !self.can_access_channel_state(session_id, uri) {
-                return Err(Error::StateNotFound { uri: uri.clone() });
-            }
+        }
+        let mut entries = BTreeMap::new();
+        for uri in unique_uris {
             let entry = if let Some(channel_id) = parse_lease_uri(uri) {
                 self.channels.check_lease_known(&channel_id)?;
                 self.channels
@@ -2529,7 +2601,25 @@ impl Default for AxpRuntime {
     }
 }
 
-fn can_access_state_in(
+fn snapshot_state_authorizer(
+    authorizer: &RwLock<Option<Arc<dyn StateAccessAuthorizer>>>,
+) -> Option<Arc<dyn StateAccessAuthorizer>> {
+    authorizer.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn snapshot_session_state_context(
+    sessions: &SessionStore,
+    session_id: &SessionId,
+) -> Option<SessionStateContext> {
+    let handle = sessions.get(session_id)?;
+    let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+    if guard.closing || guard.is_expired() {
+        return None;
+    }
+    Some(SessionStateContext::from_session(&guard))
+}
+
+fn can_access_builtin_state(
     channels: &ChannelRegistry,
     environments: &EnvironmentRegistry,
     sessions: &SessionStore,
@@ -2554,6 +2644,44 @@ fn can_access_state_in(
         return environments.can_observe(session_id, env_id);
     }
     true
+}
+
+fn can_access_state_with_context(
+    channels: &ChannelRegistry,
+    environments: &EnvironmentRegistry,
+    sessions: &SessionStore,
+    session_id: &SessionId,
+    uri: &str,
+    authorizer: Option<&dyn StateAccessAuthorizer>,
+    session_ctx: Option<&SessionStateContext>,
+) -> bool {
+    if !can_access_builtin_state(channels, environments, sessions, session_id, uri) {
+        return false;
+    }
+    match authorizer {
+        None => true,
+        Some(auth) => session_ctx.is_some_and(|ctx| auth.can_access(ctx, uri)),
+    }
+}
+
+fn can_access_state_in(
+    channels: &ChannelRegistry,
+    environments: &EnvironmentRegistry,
+    sessions: &SessionStore,
+    state_authorizer: &RwLock<Option<Arc<dyn StateAccessAuthorizer>>>,
+    session_id: &SessionId,
+    uri: &str,
+) -> bool {
+    if !can_access_builtin_state(channels, environments, sessions, session_id, uri) {
+        return false;
+    }
+    let Some(authorizer) = snapshot_state_authorizer(state_authorizer) else {
+        return true;
+    };
+    let Some(ctx) = snapshot_session_state_context(sessions, session_id) else {
+        return false;
+    };
+    authorizer.can_access(&ctx, uri)
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
@@ -5319,5 +5447,409 @@ mod tests {
             runtime.jobs().get(&job_id).is_none(),
             "finished unkeyed job must not be retained when max_retained_jobs_per_session is 0"
         );
+    }
+
+    struct TenantStateAuthorizer;
+
+    impl StateAccessAuthorizer for TenantStateAuthorizer {
+        fn can_access(&self, session: &SessionStateContext, uri: &str) -> bool {
+            if uri.starts_with("state://shared/") {
+                return true;
+            }
+            let Some(rest) = uri.strip_prefix("state://tenant/") else {
+                return false;
+            };
+            let Some((uri_tenant, _)) = rest.split_once('/') else {
+                return false;
+            };
+            session
+                .extensions
+                .get("x-tenant")
+                .and_then(|v| v.as_str())
+                .is_some_and(|session_tenant| session_tenant == uri_tenant)
+        }
+    }
+
+    struct CountingStateProvider {
+        uri: String,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl crate::StateProvider for CountingStateProvider {
+        fn list(&self, prefix: Option<&str>) -> Vec<axp_proto::StateSummary> {
+            if prefix.is_none_or(|p| self.uri.starts_with(p)) {
+                vec![axp_proto::StateSummary::new(
+                    self.uri.clone(),
+                    "application/json",
+                    1,
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn read(&self, uri: &str) -> Option<axp_proto::StateEntry> {
+            if uri != self.uri {
+                return None;
+            }
+            let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(axp_proto::StateEntry::new(
+                uri.to_owned(),
+                "application/json",
+                1,
+                serde_json::json!({ "read_count": count }),
+            ))
+        }
+    }
+
+    fn open_session_with_tenant(runtime: &AxpRuntime, tenant: &str) -> SessionId {
+        let mut exts = BTreeMap::new();
+        exts.insert(
+            "x-tenant".to_owned(),
+            serde_json::Value::String(tenant.to_owned()),
+        );
+        let id = runtime.next_session_id().expect("next session id");
+        let token = CapToken::generate().expect("cap token");
+        runtime
+            .sessions()
+            .open_with_options_and_extensions(
+                id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token,
+                SessionOptions::default(),
+                Arc::new(exts),
+            )
+            .expect("open session with tenant");
+        id
+    }
+
+    #[test]
+    fn state_auth_default_none_preserves_existing_behavior() {
+        let runtime = AxpRuntime::new();
+        let sid = open_session_with_tenant(&runtime, "alpha");
+        runtime.state().set(
+            "state://tenant/beta/doc",
+            "application/json",
+            serde_json::json!({ "secret": true }),
+        );
+
+        let listed = runtime.list_state(&sid, None).expect("list_state");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].uri, "state://tenant/beta/doc");
+
+        let read = runtime
+            .read_state(&sid, "state://tenant/beta/doc")
+            .expect("read_state");
+        assert_eq!(read.value, serde_json::json!({ "secret": true }));
+
+        let batch = runtime
+            .read_state_batch(&sid, &["state://tenant/beta/doc".to_owned()])
+            .expect("read_state_batch");
+        assert!(batch.entries.contains_key("state://tenant/beta/doc"));
+    }
+
+    #[test]
+    fn state_auth_tenant_isolation_list_read_batch_and_delegated_child() {
+        let runtime = AxpRuntime::new().with_state_authorizer(Arc::new(TenantStateAuthorizer));
+        let session_a = open_session_with_tenant(&runtime, "alpha");
+        let session_b = open_session_with_tenant(&runtime, "beta");
+        let (child_a, _, _) = runtime
+            .delegate_session(&session_a, &[], None, None)
+            .expect("delegate child session");
+
+        let alpha_lazy_reads = Arc::new(AtomicUsize::new(0));
+        let beta_lazy_reads = Arc::new(AtomicUsize::new(0));
+        runtime.state().register_provider(
+            "alpha_lazy",
+            Arc::new(CountingStateProvider {
+                uri: "state://tenant/alpha/lazy".to_owned(),
+                reads: Arc::clone(&alpha_lazy_reads),
+            }),
+        );
+        runtime.state().register_provider(
+            "beta_lazy",
+            Arc::new(CountingStateProvider {
+                uri: "state://tenant/beta/lazy".to_owned(),
+                reads: Arc::clone(&beta_lazy_reads),
+            }),
+        );
+
+        runtime.state().set(
+            "state://tenant/alpha/doc",
+            "application/json",
+            serde_json::json!({ "owner": "alpha" }),
+        );
+        runtime.state().set(
+            "state://tenant/beta/doc",
+            "application/json",
+            serde_json::json!({ "owner": "beta" }),
+        );
+        runtime.state().set(
+            "state://shared/info",
+            "application/json",
+            serde_json::json!({ "ok": true }),
+        );
+
+        // list_state shows only authorized URIs for each session and delegated child.
+        let list_uris = |sid: &SessionId| -> Vec<String> {
+            runtime
+                .list_state(sid, None)
+                .expect("list_state")
+                .entries
+                .into_iter()
+                .map(|e| e.uri)
+                .collect()
+        };
+        assert_eq!(
+            list_uris(&session_a),
+            vec![
+                "state://shared/info",
+                "state://tenant/alpha/doc",
+                "state://tenant/alpha/lazy",
+            ]
+        );
+        assert_eq!(list_uris(&child_a), list_uris(&session_a));
+        assert_eq!(
+            list_uris(&session_b),
+            vec![
+                "state://shared/info",
+                "state://tenant/beta/doc",
+                "state://tenant/beta/lazy",
+            ]
+        );
+
+        // read_state permits own tenant and denies other tenant without invoking lazy provider.
+        assert_eq!(
+            runtime
+                .read_state(&session_a, "state://tenant/alpha/doc")
+                .expect("alpha doc")
+                .value,
+            serde_json::json!({ "owner": "alpha" })
+        );
+        assert_eq!(
+            runtime
+                .read_state(&child_a, "state://tenant/alpha/doc")
+                .expect("child alpha doc")
+                .value,
+            serde_json::json!({ "owner": "alpha" })
+        );
+        assert!(matches!(
+            runtime.read_state(&session_a, "state://tenant/beta/doc"),
+            Err(Error::StateNotFound { ref uri }) if uri == "state://tenant/beta/doc"
+        ));
+        assert!(matches!(
+            runtime.read_state(&session_a, "state://tenant/beta/lazy"),
+            Err(Error::StateNotFound { ref uri }) if uri == "state://tenant/beta/lazy"
+        ));
+        assert_eq!(beta_lazy_reads.load(Ordering::SeqCst), 0);
+
+        // Batch containing a denied URI fails with StateNotFound and reads ZERO lazy providers.
+        assert!(matches!(
+            runtime.read_state_batch(
+                &session_a,
+                &[
+                    "state://tenant/alpha/lazy".to_owned(),
+                    "state://tenant/beta/lazy".to_owned(),
+                ],
+            ),
+            Err(Error::StateNotFound { ref uri }) if uri == "state://tenant/beta/lazy"
+        ));
+        assert_eq!(alpha_lazy_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(beta_lazy_reads.load(Ordering::SeqCst), 0);
+
+        // Authorized batch succeeds for parent and delegated child.
+        let ok_batch = runtime
+            .read_state_batch(
+                &child_a,
+                &[
+                    "state://shared/info".to_owned(),
+                    "state://tenant/alpha/doc".to_owned(),
+                ],
+            )
+            .expect("authorized batch");
+        assert_eq!(ok_batch.entries.len(), 2);
+
+        // Tenant B reads its own lazy URI once.
+        let beta_entry = runtime
+            .read_state(&session_b, "state://tenant/beta/lazy")
+            .expect("beta lazy");
+        assert_eq!(beta_entry.value, serde_json::json!({ "read_count": 1 }));
+        assert_eq!(beta_lazy_reads.load(Ordering::SeqCst), 1);
+
+        // Clearing authorizer restores access.
+        runtime.set_state_authorizer(None);
+        assert!(
+            runtime
+                .read_state(&session_a, "state://tenant/beta/doc")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn state_auth_subscribe_filters_replayed_and_live_events() {
+        let runtime = AxpRuntime::new().with_state_authorizer(Arc::new(TenantStateAuthorizer));
+        let session_a = open_session_with_tenant(&runtime, "alpha");
+        let session_b = open_session_with_tenant(&runtime, "beta");
+
+        runtime.state().set(
+            "state://tenant/alpha/1",
+            "application/json",
+            serde_json::json!(1),
+        );
+        runtime.state().set(
+            "state://tenant/beta/1",
+            "application/json",
+            serde_json::json!(1),
+        );
+        runtime.state().set(
+            "state://tenant/alpha/2",
+            "application/json",
+            serde_json::json!(2),
+        );
+
+        let mut stream_a = runtime
+            .subscribe_state(&session_a, Some("state://tenant/".to_owned()), 0)
+            .expect("subscribe_state");
+        let mut stream_b = runtime
+            .subscribe_state_for_session_checked(
+                Some("state://tenant/".to_owned()),
+                0,
+                session_b.clone(),
+            )
+            .expect("subscribe_state_for_session_checked");
+
+        // Replayed events are strictly tenant-isolated.
+        let a1 = stream_a.next().await.expect("a1");
+        assert_eq!(a1.uri, "state://tenant/alpha/1");
+        let a2 = stream_a.next().await.expect("a2");
+        assert_eq!(a2.uri, "state://tenant/alpha/2");
+
+        let b1 = stream_b.next().await.expect("b1");
+        assert_eq!(b1.uri, "state://tenant/beta/1");
+
+        // Live events skip other tenant's updates and deliver own updates.
+        runtime.state().set(
+            "state://tenant/beta/2",
+            "application/json",
+            serde_json::json!(2),
+        );
+        runtime.state().set(
+            "state://tenant/alpha/3",
+            "application/json",
+            serde_json::json!(3),
+        );
+
+        let a3 = stream_a.next().await.expect("a3");
+        assert_eq!(a3.uri, "state://tenant/alpha/3");
+        let b2 = stream_b.next().await.expect("b2");
+        assert_eq!(b2.uri, "state://tenant/beta/2");
+
+        // Dynamic authorizer replacement takes effect immediately on open streams.
+        runtime.set_state_authorizer(Some(Arc::new(|_: &SessionStateContext, _: &str| false)));
+        runtime.state().set(
+            "state://tenant/alpha/4",
+            "application/json",
+            serde_json::json!(4),
+        );
+        runtime.state().close_subscribers();
+        assert!(stream_a.next().await.is_none());
+        assert!(stream_b.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn state_auth_cannot_widen_builtin_channel_or_environment_isolation() {
+        let runtime = AxpRuntime::new()
+            .with_state_authorizer(Arc::new(|_: &SessionStateContext, _: &str| true));
+        let session_b = open_session_with_tenant(&runtime, "beta");
+
+        let foreign_channel_screen = "state://channel/c_999/screen";
+        let foreign_channel_lease = "state://channel/c_999/lease";
+        let foreign_env = "state://environment/env_foreign";
+
+        runtime.state().set(
+            foreign_channel_screen,
+            "application/json",
+            serde_json::json!({ "frame": 1 }),
+        );
+        runtime.state().set(
+            foreign_env,
+            "application/json",
+            serde_json::json!({ "state": "ready" }),
+        );
+        runtime.state().set(
+            "state://app/visible",
+            "application/json",
+            serde_json::json!({ "ok": true }),
+        );
+
+        let listed: Vec<String> = runtime
+            .list_state(&session_b, None)
+            .expect("list_state")
+            .entries
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        assert_eq!(listed, vec!["state://app/visible"]);
+
+        for denied in [foreign_channel_screen, foreign_channel_lease, foreign_env] {
+            assert!(matches!(
+                runtime.read_state(&session_b, denied),
+                Err(Error::StateNotFound { ref uri }) if uri == denied
+            ));
+            assert!(matches!(
+                runtime.read_state_when_known(&session_b, denied).await,
+                Err(Error::StateNotFound { ref uri }) if uri == denied
+            ));
+        }
+
+        let mut stream = runtime
+            .subscribe_state(&session_b, None, 0)
+            .expect("subscribe_state");
+        let evt = stream.next().await.expect("visible event");
+        assert_eq!(evt.uri, "state://app/visible");
+    }
+
+    #[test]
+    fn state_auth_does_not_hold_locks_and_rejects_closed_session() {
+        let runtime = AxpRuntime::new();
+        let rt_clone = runtime.clone();
+        let sid = open_session_with_tenant(&runtime, "alpha");
+
+        runtime.state().set(
+            "state://app/item",
+            "application/json",
+            serde_json::json!({ "v": 1 }),
+        );
+
+        // Acquires write locks on state_authorizer, session, and state store
+        // inside can_access to prove no lock is held during authorization.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        runtime.set_state_authorizer(Some(Arc::new(
+            move |ctx: &SessionStateContext, uri: &str| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = rt_clone.sessions().get(&ctx.session_id).map(|h| {
+                    let g = h.write().unwrap_or_else(|p| p.into_inner());
+                    g.touch();
+                });
+                let _ = rt_clone.state().read("state://app/other");
+                let guard = rt_clone
+                    .state_authorizer
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                drop(guard);
+                uri == "state://app/item" && ctx.tier == EnforcementTier::DevNone
+            },
+        )));
+
+        assert!(runtime.read_state(&sid, "state://app/item").is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let filter = runtime.state_uri_filter_for_session(sid.clone());
+        assert!(filter("state://app/item"));
+        runtime.close_session(&sid).expect("close session");
+        assert!(!filter("state://app/item"));
     }
 }
