@@ -1014,3 +1014,347 @@ async fn state_snapshot_and_diff_handle_55_uris_and_ignore_out_of_prefix_baselin
     let _ = tx.send(());
     let _ = handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_snapshot_preserves_uri_prefix_and_single_entry_scopes_and_cli_assertions() {
+    let runtime = AxpRuntime::new();
+    runtime.state().set(
+        "state://app/settings",
+        "application/json",
+        serde_json::json!({
+            "theme": "dark",
+            "retries": -1,
+            "note": null,
+            "invoice_seq": 10,
+            "custom_tick": 1
+        }),
+    );
+    runtime.state().set(
+        "state://app/devices/1",
+        "application/json",
+        serde_json::json!({ "paused": false }),
+    );
+    runtime.state().set(
+        "state://app/other",
+        "application/json",
+        serde_json::json!({ "count": 1 }),
+    );
+
+    let state = AppState::with_runtime(runtime.clone())
+        .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
+        .expect("valid policy");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let ws = workspace.path().to_str().expect("utf8 ws");
+    let uri_snap_path = workspace.path().join("before_uri.json");
+    let uri_snap_str = uri_snap_path.to_str().expect("utf8 uri snap");
+    let two_uri_snap_path = workspace.path().join("before_two.json");
+    let two_uri_snap_str = two_uri_snap_path.to_str().expect("utf8 two uri snap");
+    let prefix_snap_path = workspace.path().join("before_prefix.json");
+    let prefix_snap_str = prefix_snap_path.to_str().expect("utf8 prefix snap");
+    let single_snap_path = workspace.path().join("single.json");
+    let single_snap_str = single_snap_path.to_str().expect("utf8 single snap");
+
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "connect",
+            &base_url,
+            "--workspace",
+            ws,
+            "--sandbox-tier",
+            "dev-none",
+            "--json",
+        ],
+    );
+
+    let profile_raw =
+        std::fs::read_to_string(state_dir.path().join("profile.json")).expect("read profile");
+    let profile_json: serde_json::Value =
+        serde_json::from_str(&profile_raw).expect("parse profile");
+    let cap_token = profile_json["cap_token"]
+        .as_str()
+        .expect("cap_token")
+        .to_owned();
+
+    // 1. Capture single --uri snapshot and verify scope + metadata (never leaks cap_token).
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--uri",
+            "state://app/settings",
+            "--uri",
+            "state://app/settings",
+            "-o",
+            uri_snap_str,
+            "--json",
+        ],
+    );
+    let snap_raw = std::fs::read_to_string(&uri_snap_path).expect("read uri snap");
+    assert!(!snap_raw.contains(&cap_token));
+    let snap_json: serde_json::Value = serde_json::from_str(&snap_raw).expect("parse uri snap");
+    assert_eq!(snap_json["schema_version"], 1);
+    assert_eq!(snap_json["scope"]["mode"], "uris");
+    assert_eq!(
+        snap_json["scope"]["uris"],
+        serde_json::json!(["state://app/settings"])
+    );
+    assert_eq!(snap_json["scope"]["complete"], true);
+    assert!(snap_json["captured_at_millis"].as_u64().is_some());
+    assert_eq!(snap_json["endpoint"], base_url);
+
+    // 2. Live diff against --uri snapshot passes idempotently with zero unrelated added URIs.
+    let uri_diff = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--expect-idempotent",
+            "--require-exists",
+            "state://app/settings#/note",
+            "--require-absent",
+            "state://app/settings#/missing",
+            "--require-equals",
+            "state://app/settings#/retries",
+            "-1",
+            "--require-equals",
+            "state://app/settings#/note",
+            "null",
+            "--json",
+        ],
+    );
+    assert_eq!(uri_diff["ok"], true);
+    assert_eq!(uri_diff["before_count"], 1);
+    assert_eq!(uri_diff["after_count"], 1);
+    assert_eq!(uri_diff["domain_diff_count"], 0);
+
+    // 3. Adding an unrelated URI does not pollute the --uri-scoped diff.
+    runtime.state().set(
+        "state://app/extra",
+        "application/json",
+        serde_json::json!({ "added": true }),
+    );
+    let uri_diff_after_extra = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--expect-idempotent",
+            "--json",
+        ],
+    );
+    assert_eq!(uri_diff_after_extra["ok"], true);
+    assert_eq!(uri_diff_after_extra["before_count"], 1);
+    assert_eq!(uri_diff_after_extra["after_count"], 1);
+
+    // 4. Unresolved --require-unchanged target fails with exit 1.
+    let unresolved = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--expect-idempotent",
+            "--require-unchanged",
+            "state://app/settings#/no_such_field",
+            "--json",
+        ],
+    );
+    assert_eq!(unresolved.status.code(), Some(1));
+    let unresolved_json: serde_json::Value =
+        serde_json::from_slice(&unresolved.stdout).expect("diff json");
+    assert_eq!(unresolved_json["ok"], false);
+    assert!(
+        unresolved_json["assertions"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unresolved target")
+    );
+
+    // 5. Invalid JSON in --require-equals and conflicting key overrides exit 2.
+    let bad_json = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--require-equals",
+            "state://app/settings#/theme",
+            "{invalid",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_json.status.code(), Some(2));
+
+    let conflict_keys = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--metadata-key",
+            "custom_tick",
+            "--domain-key",
+            "CUSTOM_TICK",
+            "--json",
+        ],
+    );
+    assert_eq!(conflict_keys.status.code(), Some(2));
+
+    // 6. --prefix scope is preserved automatically without repeating --prefix.
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--prefix",
+            "state://app/devices/",
+            "-o",
+            prefix_snap_str,
+            "--json",
+        ],
+    );
+    let prefix_snap_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefix_snap_path).expect("read prefix"))
+            .expect("parse prefix");
+    assert_eq!(prefix_snap_json["scope"]["mode"], "prefix");
+    assert_eq!(prefix_snap_json["scope"]["prefix"], "state://app/devices/");
+    assert_eq!(prefix_snap_json["scope"]["complete"], true);
+
+    runtime.state().set(
+        "state://app/other",
+        "application/json",
+        serde_json::json!({ "count": 99 }),
+    );
+    let prefix_diff = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            prefix_snap_str,
+            "--expect-idempotent",
+            "--json",
+        ],
+    );
+    assert_eq!(prefix_diff["ok"], true);
+    assert_eq!(prefix_diff["before_count"], 1);
+    assert_eq!(prefix_diff["after_count"], 1);
+
+    // 7. Single `state.read` entry scopes live diff to only that URI.
+    let single_entry = run_json(
+        state_dir.path(),
+        &["state", "read", "state://app/devices/1", "--json"],
+    );
+    std::fs::write(
+        &single_snap_path,
+        serde_json::to_vec_pretty(&single_entry).expect("serialize single"),
+    )
+    .expect("write single");
+    let single_diff = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            single_snap_str,
+            "--expect-idempotent",
+            "--json",
+        ],
+    );
+    assert_eq!(single_diff["ok"], true);
+    assert_eq!(single_diff["before_count"], 1);
+    assert_eq!(single_diff["after_count"], 1);
+
+    // 8. Deleted URI in a multi-URI --uri snapshot falls back from read_batch NOT_FOUND to read.
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--uri",
+            "state://app/settings",
+            "--uri",
+            "state://app/other",
+            "-o",
+            two_uri_snap_str,
+            "--json",
+        ],
+    );
+    runtime.state().remove("state://app/other");
+    let removed_diff = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            two_uri_snap_str,
+            "--require-absent",
+            "state://app/other",
+            "--json",
+        ],
+    );
+    assert_eq!(removed_diff["ok"], true);
+    assert_eq!(removed_diff["before_count"], 2);
+    assert_eq!(removed_diff["after_count"], 1);
+    assert_eq!(removed_diff["entries"][0]["uri"], "state://app/other");
+    assert_eq!(removed_diff["entries"][0]["status"], "removed");
+
+    // 9. --domain-key invoice_seq and --metadata-key custom_tick over CLI.
+    runtime.state().set(
+        "state://app/settings",
+        "application/json",
+        serde_json::json!({
+            "theme": "dark",
+            "retries": -1,
+            "note": null,
+            "invoice_seq": 11,
+            "custom_tick": 2
+        }),
+    );
+    let override_diff = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            uri_snap_str,
+            "--domain-key",
+            "invoice_seq",
+            "--metadata-key",
+            "custom_tick",
+            "--require-changed",
+            "state://app/settings#/invoice_seq",
+            "--json",
+        ],
+    );
+    assert_eq!(override_diff["ok"], true);
+    assert_eq!(override_diff["domain_diff_count"], 1);
+    assert_eq!(override_diff["metadata_only_diff_count"], 1);
+
+    let _ = tx.send(());
+    let _ = handle.await;
+}

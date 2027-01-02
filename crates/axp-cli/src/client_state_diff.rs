@@ -87,6 +87,31 @@ pub struct StateDiffArgs {
     #[arg(long = "require-unchanged", value_name = "TARGET")]
     pub require_unchanged: Vec<String>,
 
+    /// Require target to exist in `after` (explicit JSON `null` exists). Repeatable.
+    #[arg(long = "require-exists", value_name = "TARGET")]
+    pub require_exists: Vec<String>,
+
+    /// Require target to be absent in `after` (explicit JSON `null` fails). Repeatable.
+    #[arg(long = "require-absent", value_name = "TARGET")]
+    pub require_absent: Vec<String>,
+
+    /// Require target in `after` to equal a JSON literal. Repeatable.
+    #[arg(
+        long = "require-equals",
+        num_args = 2,
+        value_names = ["TARGET", "JSON"],
+        allow_negative_numbers = true
+    )]
+    pub require_equals: Vec<String>,
+
+    /// Classify exact key name as `metadata_only` (case-insensitive). Repeatable.
+    #[arg(long = "metadata-key", value_name = "KEY")]
+    pub metadata_keys: Vec<String>,
+
+    /// Force exact key name to `domain`, overriding default metadata patterns (case-insensitive). Repeatable.
+    #[arg(long = "domain-key", value_name = "KEY")]
+    pub domain_keys: Vec<String>,
+
     /// Assert zero domain changes across all URIs.
     #[arg(long = "expect-idempotent")]
     pub expect_idempotent: bool,
@@ -131,13 +156,56 @@ impl From<StateEntry> for SnapshotEntry {
     }
 }
 
+/// Selection mode recorded when a snapshot bundle was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotScopeMode {
+    All,
+    Prefix,
+    Uris,
+}
+
+/// Selection scope recorded in a snapshot bundle so live diffs preserve the same URI set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotScope {
+    /// How the snapshot entries were selected (`all`, `prefix`, or `uris`).
+    pub mode: SnapshotScopeMode,
+    /// Prefix filter used when `mode` is `prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Deduplicated, sorted URI list used when `mode` is `uris`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uris: Option<Vec<String>>,
+    /// Whether the captured snapshot represents the complete selection.
+    pub complete: bool,
+}
+
 /// Portable JSON bundle produced by `axp state snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     /// Snapshot bundle schema version (`1`).
     pub schema_version: u32,
+    /// Selection scope recorded when capturing this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SnapshotScope>,
+    /// Unix epoch timestamp in milliseconds when this snapshot was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_millis: Option<u64>,
+    /// Server endpoint URL from the active profile (never contains auth tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// State entries keyed by URI.
     pub entries: BTreeMap<String, SnapshotEntry>,
+}
+
+/// Parsed snapshot contents along with optional bundle metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSnapshot {
+    pub entries: BTreeMap<String, SnapshotEntry>,
+    pub scope: Option<SnapshotScope>,
+    pub captured_at_millis: Option<u64>,
+    pub endpoint: Option<String>,
+    pub is_single_entry: bool,
 }
 
 /// Classification of a JSON value diff.
@@ -209,11 +277,16 @@ pub struct AssertionResult {
     pub reason: Option<String>,
 }
 
-/// Options controlling `axp state diff` assertion evaluation.
+/// Options controlling `axp state diff` assertion evaluation and key classification.
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
     pub require_changed: Vec<String>,
     pub require_unchanged: Vec<String>,
+    pub require_exists: Vec<String>,
+    pub require_absent: Vec<String>,
+    pub require_equals: Vec<(String, Value)>,
+    pub metadata_keys: Vec<String>,
+    pub domain_keys: Vec<String>,
     pub expect_idempotent: bool,
     pub allow_revision_only: bool,
 }
@@ -291,20 +364,74 @@ pub fn is_metadata_key(key: &str) -> bool {
         || lower.ends_with("_seq")
 }
 
-fn classify_key(key: Option<&str>) -> DiffClassification {
-    if key.is_some_and(is_metadata_key) {
-        DiffClassification::MetadataOnly
-    } else {
+#[derive(Debug, Clone, Default)]
+struct KeyClassifier {
+    metadata_keys: BTreeSet<String>,
+    domain_keys: BTreeSet<String>,
+}
+
+impl KeyClassifier {
+    fn from_slices(
+        metadata_keys: &[String],
+        domain_keys: &[String],
+    ) -> Result<Self, CliUsageError> {
+        let meta: BTreeSet<String> = metadata_keys
+            .iter()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        let dom: BTreeSet<String> = domain_keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+        if let Some(conflict) = meta.intersection(&dom).next() {
+            return Err(CliUsageError(format!(
+                "key `{conflict}` cannot appear in both --metadata-key and --domain-key"
+            )));
+        }
+        Ok(Self {
+            metadata_keys: meta,
+            domain_keys: dom,
+        })
+    }
+
+    fn is_explicit_metadata_key(&self, key: Option<&str>) -> bool {
+        let Some(k) = key else {
+            return false;
+        };
+        self.metadata_keys.contains(&k.to_ascii_lowercase())
+    }
+
+    fn classify(&self, key: Option<&str>) -> DiffClassification {
+        let Some(k) = key else {
+            return DiffClassification::Domain;
+        };
+        let lower = k.to_ascii_lowercase();
+        if self.domain_keys.contains(&lower) {
+            return DiffClassification::Domain;
+        }
+        if self.metadata_keys.contains(&lower) || is_metadata_key(k) {
+            return DiffClassification::MetadataOnly;
+        }
         DiffClassification::Domain
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeyContext<'a> {
+    /// Direct object property key (or root / heuristic-stripped array element when `None`).
+    Direct(Option<&'a str>),
+    /// Element inside an array whose parent key was explicitly passed via `--metadata-key`.
+    ExplicitMetadataElement,
+}
+
+fn is_json_primitive(v: &Value) -> bool {
+    !matches!(v, Value::Object(_) | Value::Array(_))
 }
 
 fn diff_values(
     before: &Value,
     after: &Value,
     pointer: &str,
-    leaf_key: Option<&str>,
+    key_ctx: KeyContext<'_>,
     depth: usize,
+    classifier: &KeyClassifier,
     out: &mut Vec<ValueDiff>,
 ) -> Result<(), CliUsageError> {
     if depth > MAX_DIFF_DEPTH {
@@ -328,19 +455,27 @@ fn diff_values(
                 let child_ptr = join_pointer(pointer, key);
                 match (b_map.get(key), a_map.get(key)) {
                     (Some(bv), Some(av)) => {
-                        diff_values(bv, av, &child_ptr, Some(key), depth + 1, out)?;
+                        diff_values(
+                            bv,
+                            av,
+                            &child_ptr,
+                            KeyContext::Direct(Some(key)),
+                            depth + 1,
+                            classifier,
+                            out,
+                        )?;
                     }
                     (None, Some(av)) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Added,
-                        classification: classify_key(Some(key)),
+                        classification: classifier.classify(Some(key)),
                         before: None,
                         after: Some(av.clone()),
                     }),
                     (Some(bv), None) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Removed,
-                        classification: classify_key(Some(key)),
+                        classification: classifier.classify(Some(key)),
                         before: Some(bv.clone()),
                         after: None,
                     }),
@@ -349,25 +484,42 @@ fn diff_values(
             }
         }
         (Value::Array(b_arr), Value::Array(a_arr)) => {
+            let elem_ctx = match key_ctx {
+                KeyContext::Direct(k) if classifier.is_explicit_metadata_key(k) => {
+                    KeyContext::ExplicitMetadataElement
+                }
+                KeyContext::ExplicitMetadataElement => KeyContext::ExplicitMetadataElement,
+                KeyContext::Direct(_) => KeyContext::Direct(None),
+            };
             let max_len = b_arr.len().max(a_arr.len());
             for idx in 0..max_len {
                 let idx_str = idx.to_string();
                 let child_ptr = join_pointer(pointer, &idx_str);
                 match (b_arr.get(idx), a_arr.get(idx)) {
                     (Some(bv), Some(av)) => {
-                        diff_values(bv, av, &child_ptr, None, depth + 1, out)?;
+                        diff_values(bv, av, &child_ptr, elem_ctx, depth + 1, classifier, out)?;
                     }
                     (None, Some(av)) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Added,
-                        classification: classify_key(None),
+                        classification: match elem_ctx {
+                            KeyContext::ExplicitMetadataElement if is_json_primitive(av) => {
+                                DiffClassification::MetadataOnly
+                            }
+                            _ => DiffClassification::Domain,
+                        },
                         before: None,
                         after: Some(av.clone()),
                     }),
                     (Some(bv), None) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Removed,
-                        classification: classify_key(None),
+                        classification: match elem_ctx {
+                            KeyContext::ExplicitMetadataElement if is_json_primitive(bv) => {
+                                DiffClassification::MetadataOnly
+                            }
+                            _ => DiffClassification::Domain,
+                        },
                         before: Some(bv.clone()),
                         after: None,
                     }),
@@ -378,7 +530,15 @@ fn diff_values(
         _ => out.push(ValueDiff {
             pointer: pointer.to_owned(),
             kind: DiffKind::Changed,
-            classification: classify_key(leaf_key),
+            classification: match key_ctx {
+                KeyContext::Direct(k) => classifier.classify(k),
+                KeyContext::ExplicitMetadataElement
+                    if is_json_primitive(before) && is_json_primitive(after) =>
+                {
+                    DiffClassification::MetadataOnly
+                }
+                KeyContext::ExplicitMetadataElement => DiffClassification::Domain,
+            },
             before: Some(before.clone()),
             after: Some(after.clone()),
         }),
@@ -392,10 +552,19 @@ fn diff_values(
 /// - snapshot bundles: `{ "schema_version": 1, "entries": { "<uri>": { ... } } }`
 /// - `state.read_batch` responses: `{ "entries": { "<uri>": { ... } } }`
 /// - single `state.read` entry: `{ "uri": "<uri>", "revision": N, "value": ... }`
+#[cfg(test)]
 pub fn parse_snapshot_json(
     raw: &str,
     source_label: &str,
 ) -> Result<BTreeMap<String, SnapshotEntry>, CliUsageError> {
+    parse_snapshot_with_metadata(raw, source_label).map(|p| p.entries)
+}
+
+/// Parse snapshot JSON preserving optional scope, timestamp, endpoint, and single-entry flags.
+pub fn parse_snapshot_with_metadata(
+    raw: &str,
+    source_label: &str,
+) -> Result<ParsedSnapshot, CliUsageError> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| CliUsageError(format!("invalid JSON in `{source_label}`: {e}")))?;
     let Some(obj) = val.as_object() else {
@@ -425,7 +594,43 @@ pub fn parse_snapshot_json(
                 })?;
             map.insert(key.clone(), entry);
         }
-        return Ok(map);
+        let scope = match obj.get("scope") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value::<SnapshotScope>(v.clone()).map_err(|e| {
+                    CliUsageError(format!(
+                        "invalid snapshot `{source_label}`: invalid `scope`: {e}"
+                    ))
+                })?,
+            ),
+            _ => None,
+        };
+        let captured_at_millis = match obj.get("captured_at_millis") {
+            Some(v) if !v.is_null() => {
+                Some(serde_json::from_value::<u64>(v.clone()).map_err(|e| {
+                    CliUsageError(format!(
+                        "invalid snapshot `{source_label}`: invalid `captured_at_millis`: {e}"
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+        let endpoint = match obj.get("endpoint") {
+            Some(v) if !v.is_null() => {
+                Some(serde_json::from_value::<String>(v.clone()).map_err(|e| {
+                    CliUsageError(format!(
+                        "invalid snapshot `{source_label}`: invalid `endpoint`: {e}"
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+        return Ok(ParsedSnapshot {
+            entries: map,
+            scope,
+            captured_at_millis,
+            endpoint,
+            is_single_entry: false,
+        });
     }
 
     if obj.contains_key("uri") && obj.contains_key("revision") && obj.contains_key("value") {
@@ -434,7 +639,13 @@ pub fn parse_snapshot_json(
         })?;
         let mut map = BTreeMap::new();
         map.insert(entry.uri.clone(), entry);
-        return Ok(map);
+        return Ok(ParsedSnapshot {
+            entries: map,
+            scope: None,
+            captured_at_millis: None,
+            endpoint: None,
+            is_single_entry: true,
+        });
     }
 
     Err(CliUsageError(format!(
@@ -442,10 +653,33 @@ pub fn parse_snapshot_json(
     )))
 }
 
-fn read_snapshot_file(path: &Path) -> Result<BTreeMap<String, SnapshotEntry>, CliUsageError> {
+fn read_snapshot_file_with_metadata(path: &Path) -> Result<ParsedSnapshot, CliUsageError> {
     let raw = fs::read_to_string(path)
         .map_err(|e| CliUsageError(format!("failed to read snapshot `{}`: {e}", path.display())))?;
-    parse_snapshot_json(&raw, &path.display().to_string())
+    parse_snapshot_with_metadata(&raw, &path.display().to_string())
+}
+
+fn read_snapshot_file(path: &Path) -> Result<BTreeMap<String, SnapshotEntry>, CliUsageError> {
+    read_snapshot_file_with_metadata(path).map(|p| p.entries)
+}
+
+fn parse_require_equals_args(raw: &[String]) -> Result<Vec<(String, Value)>, CliUsageError> {
+    let (pairs, remainder) = raw.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(CliUsageError(
+            "--require-equals requires pairs of <TARGET> <JSON>".to_owned(),
+        ));
+    }
+    let mut parsed = Vec::with_capacity(pairs.len());
+    for [target, json_str] in pairs {
+        let expected: Value = serde_json::from_str(json_str).map_err(|e| {
+            CliUsageError(format!(
+                "invalid JSON value `{json_str}` for --require-equals `{target}`: {e}"
+            ))
+        })?;
+        parsed.push((target.clone(), expected));
+    }
+    Ok(parsed)
 }
 
 fn resolve_target(raw: &str, all_uris: &BTreeSet<String>) -> Result<TargetRef, CliUsageError> {
@@ -503,6 +737,7 @@ fn target_domain_diff_count(
     before: &BTreeMap<String, SnapshotEntry>,
     after: &BTreeMap<String, SnapshotEntry>,
     target: &TargetRef,
+    classifier: &KeyClassifier,
 ) -> Result<usize, CliUsageError> {
     let b_val = before
         .get(&target.uri)
@@ -514,13 +749,21 @@ fn target_domain_diff_count(
     Ok(match (b_val, a_val) {
         (Some(bv), Some(av)) => {
             let mut diffs = Vec::new();
-            diff_values(bv, av, &target.pointer, leaf_key.as_deref(), 0, &mut diffs)?;
+            diff_values(
+                bv,
+                av,
+                &target.pointer,
+                KeyContext::Direct(leaf_key.as_deref()),
+                0,
+                classifier,
+                &mut diffs,
+            )?;
             diffs
                 .iter()
                 .filter(|d| d.classification == DiffClassification::Domain)
                 .count()
         }
-        (None, Some(_)) | (Some(_), None) => match classify_key(leaf_key.as_deref()) {
+        (None, Some(_)) | (Some(_), None) => match classifier.classify(leaf_key.as_deref()) {
             DiffClassification::Domain => 1,
             DiffClassification::MetadataOnly => 0,
         },
@@ -528,18 +771,27 @@ fn target_domain_diff_count(
     })
 }
 
-fn target_value_changed(
+fn check_target_unchanged(
     before: &BTreeMap<String, SnapshotEntry>,
     after: &BTreeMap<String, SnapshotEntry>,
     target: &TargetRef,
-) -> bool {
+    raw_target: &str,
+) -> Result<(), String> {
     let b_val = before
         .get(&target.uri)
         .and_then(|e| resolve_pointer(&e.value, &target.pointer));
     let a_val = after
         .get(&target.uri)
         .and_then(|e| resolve_pointer(&e.value, &target.pointer));
-    b_val != a_val
+    match (b_val, a_val) {
+        (Some(b), Some(a)) if b == a => Ok(()),
+        (Some(_), Some(_)) => Err(format!("required unchanged target `{raw_target}` changed")),
+        (Some(_), None) => Err(format!("required unchanged target `{raw_target}` removed")),
+        (None, Some(_)) => Err(format!("required unchanged target `{raw_target}` added")),
+        (None, None) => Err(format!(
+            "unresolved target `{raw_target}`: missing in both before and after snapshots"
+        )),
+    }
 }
 
 /// Compare `before` and `after` snapshots and evaluate assertions in `opts`.
@@ -549,6 +801,8 @@ pub fn diff_snapshots(
     mode: &str,
     opts: &DiffOptions,
 ) -> Result<StateDiffReport, CliUsageError> {
+    let classifier = KeyClassifier::from_slices(&opts.metadata_keys, &opts.domain_keys)?;
+
     let mut all_uris: BTreeSet<String> = BTreeSet::new();
     for uri in before.keys() {
         all_uris.insert(uri.clone());
@@ -606,7 +860,15 @@ pub fn diff_snapshots(
                     revision_changed_uris.push(uri.clone());
                 }
                 let mut diffs = Vec::new();
-                diff_values(&b.value, &a.value, "", None, 0, &mut diffs)?;
+                diff_values(
+                    &b.value,
+                    &a.value,
+                    "",
+                    KeyContext::Direct(None),
+                    0,
+                    &classifier,
+                    &mut diffs,
+                )?;
                 let mut entry_domain = 0usize;
                 let mut entry_meta = 0usize;
                 for d in &diffs {
@@ -659,7 +921,7 @@ pub fn diff_snapshots(
 
     for raw_target in &opts.require_changed {
         let target = resolve_target(raw_target, &all_uris)?;
-        let count = target_domain_diff_count(before, after, &target)?;
+        let count = target_domain_diff_count(before, after, &target, &classifier)?;
         if count > 0 {
             assertions.push(AssertionResult {
                 kind: "require_changed".to_owned(),
@@ -681,22 +943,117 @@ pub fn diff_snapshots(
 
     for raw_target in &opts.require_unchanged {
         let target = resolve_target(raw_target, &all_uris)?;
-        if target_value_changed(before, after, &target) {
-            let reason = format!("required unchanged target `{raw_target}` changed");
+        match check_target_unchanged(before, after, &target, raw_target) {
+            Ok(()) => {
+                assertions.push(AssertionResult {
+                    kind: "require_unchanged".to_owned(),
+                    target: raw_target.clone(),
+                    passed: true,
+                    reason: None,
+                });
+            }
+            Err(reason) => {
+                failures.push(reason.clone());
+                assertions.push(AssertionResult {
+                    kind: "require_unchanged".to_owned(),
+                    target: raw_target.clone(),
+                    passed: false,
+                    reason: Some(reason),
+                });
+            }
+        }
+    }
+
+    for raw_target in &opts.require_exists {
+        let target = resolve_target(raw_target, &all_uris)?;
+        let exists = after
+            .get(&target.uri)
+            .and_then(|e| resolve_pointer(&e.value, &target.pointer))
+            .is_some();
+        if exists {
+            assertions.push(AssertionResult {
+                kind: "require_exists".to_owned(),
+                target: raw_target.clone(),
+                passed: true,
+                reason: None,
+            });
+        } else {
+            let reason =
+                format!("required existing target `{raw_target}` missing in after snapshot");
             failures.push(reason.clone());
             assertions.push(AssertionResult {
-                kind: "require_unchanged".to_owned(),
+                kind: "require_exists".to_owned(),
+                target: raw_target.clone(),
+                passed: false,
+                reason: Some(reason),
+            });
+        }
+    }
+
+    for raw_target in &opts.require_absent {
+        let target = resolve_target(raw_target, &all_uris)?;
+        let found = after
+            .get(&target.uri)
+            .and_then(|e| resolve_pointer(&e.value, &target.pointer));
+        if let Some(actual) = found {
+            let reason = format!(
+                "required absent target `{raw_target}` exists in after snapshot with value {actual}"
+            );
+            failures.push(reason.clone());
+            assertions.push(AssertionResult {
+                kind: "require_absent".to_owned(),
                 target: raw_target.clone(),
                 passed: false,
                 reason: Some(reason),
             });
         } else {
             assertions.push(AssertionResult {
-                kind: "require_unchanged".to_owned(),
+                kind: "require_absent".to_owned(),
                 target: raw_target.clone(),
                 passed: true,
                 reason: None,
             });
+        }
+    }
+
+    for (raw_target, expected) in &opts.require_equals {
+        let target = resolve_target(raw_target, &all_uris)?;
+        let found = after
+            .get(&target.uri)
+            .and_then(|e| resolve_pointer(&e.value, &target.pointer));
+        match found {
+            Some(actual) if actual == expected => {
+                assertions.push(AssertionResult {
+                    kind: "require_equals".to_owned(),
+                    target: raw_target.clone(),
+                    passed: true,
+                    reason: None,
+                });
+            }
+            Some(actual) => {
+                let reason = format!(
+                    "required equal target `{raw_target}` mismatch: actual {actual}, expected {expected}"
+                );
+                failures.push(reason.clone());
+                assertions.push(AssertionResult {
+                    kind: "require_equals".to_owned(),
+                    target: raw_target.clone(),
+                    passed: false,
+                    reason: Some(reason),
+                });
+            }
+            None => {
+                let reason = format!(
+                    "required equal target `{raw_target}` missing in after snapshot: expected {expected}"
+                );
+                failures.push(reason.clone());
+                assertions.push(AssertionResult {
+                    kind: "require_equals".to_owned(),
+                    target: raw_target.clone(),
+                    passed: false,
+                    reason: Some(reason),
+                });
+            }
         }
     }
 
@@ -976,6 +1333,69 @@ impl<'a> StateRpcSession<'a> {
         Ok(entries)
     }
 
+    async fn read_uris_batched_ignore_not_found(
+        &mut self,
+        uris: &[String],
+    ) -> Result<BTreeMap<String, SnapshotEntry>, Box<dyn std::error::Error>> {
+        let mut entries = BTreeMap::new();
+        for chunk in uris.chunks(STATE_BATCH_CHUNK_SIZE) {
+            let res = match self
+                .deadline
+                .run(
+                    "state.read_batch",
+                    self.client.read_state_batch(
+                        &SessionId(self.profile.session_id.clone()),
+                        &self.profile.cap_token,
+                        chunk.to_vec(),
+                    ),
+                )
+                .await
+            {
+                Ok(r) => Ok(r),
+                Err(err) => {
+                    if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                        && is_unauthorized(client_err)
+                    {
+                        self.recover_unauthorized(err).await?;
+                        self.deadline
+                            .run(
+                                "state.read_batch",
+                                self.client.read_state_batch(
+                                    &SessionId(self.profile.session_id.clone()),
+                                    &self.profile.cap_token,
+                                    chunk.to_vec(),
+                                ),
+                            )
+                            .await
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+            match res {
+                Ok(resp) => {
+                    self.session_established = true;
+                    for (uri, entry) in resp.entries {
+                        entries.insert(uri, SnapshotEntry::from(entry));
+                    }
+                }
+                Err(err) => {
+                    if let Some(axp_client::Error::Rpc { code, .. }) =
+                        err.downcast_ref::<axp_client::Error>()
+                        && *code == axp_transport::NOT_FOUND
+                    {
+                        self.session_established = true;
+                        self.read_remaining_ignore_not_found(chunk, &mut entries)
+                            .await?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     async fn read_remaining_ignore_not_found(
         &mut self,
         uris: &[String],
@@ -1035,25 +1455,102 @@ impl<'a> StateRpcSession<'a> {
     }
 }
 
+fn sanitize_endpoint(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_owned();
+    };
+    if scheme.eq_ignore_ascii_case("unix") {
+        return without_query.to_owned();
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    format!("{scheme}://{host_port}{path}")
+}
+
+fn now_unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+async fn fetch_live_for_prefix(
+    rpc: &mut StateRpcSession<'_>,
+    before: &BTreeMap<String, SnapshotEntry>,
+    prefix: Option<&str>,
+) -> Result<BTreeMap<String, SnapshotEntry>, Box<dyn std::error::Error>> {
+    let listed: BTreeSet<String> = rpc.list_uris(prefix).await?.into_iter().collect();
+    let listed_vec: Vec<String> = listed.iter().cloned().collect();
+    let mut after = rpc.read_uris_batched(&listed_vec).await?;
+
+    // Read any in-scope baseline URI not returned by `state.list` (for example non-listed
+    // virtual URIs), treating `NOT_FOUND` as removed.
+    let missing_from_list: Vec<String> = before
+        .keys()
+        .filter(|uri| !after.contains_key(*uri) && prefix.is_none_or(|pfx| uri.starts_with(pfx)))
+        .cloned()
+        .collect();
+    rpc.read_remaining_ignore_not_found(&missing_from_list, &mut after)
+        .await?;
+    Ok(after)
+}
+
 /// Execute `axp state snapshot`.
 pub async fn state_snapshot(args: StateSnapshotArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
     let mut rpc = StateRpcSession::open(profile_name.as_deref(), &args.client_opts)?;
 
-    let uri_set: BTreeSet<String> = if args.uris.is_empty() {
-        rpc.list_uris(args.prefix.as_deref())
+    let (uri_list, scope) = if !args.uris.is_empty() {
+        let uri_set: BTreeSet<String> = args.uris.iter().cloned().collect();
+        let list: Vec<String> = uri_set.into_iter().collect();
+        let scope = SnapshotScope {
+            mode: SnapshotScopeMode::Uris,
+            prefix: None,
+            uris: Some(list.clone()),
+            complete: true,
+        };
+        (list, scope)
+    } else if let Some(prefix) = &args.prefix {
+        let uri_set: BTreeSet<String> = rpc
+            .list_uris(Some(prefix.as_str()))
             .await?
             .into_iter()
-            .collect()
+            .collect();
+        let list: Vec<String> = uri_set.into_iter().collect();
+        let scope = SnapshotScope {
+            mode: SnapshotScopeMode::Prefix,
+            prefix: Some(prefix.clone()),
+            uris: None,
+            complete: true,
+        };
+        (list, scope)
     } else {
-        args.uris.iter().cloned().collect()
+        let uri_set: BTreeSet<String> = rpc.list_uris(None).await?.into_iter().collect();
+        let list: Vec<String> = uri_set.into_iter().collect();
+        let scope = SnapshotScope {
+            mode: SnapshotScopeMode::All,
+            prefix: None,
+            uris: None,
+            complete: true,
+        };
+        (list, scope)
     };
-    let uri_list: Vec<String> = uri_set.into_iter().collect();
 
     let entries = rpc.read_uris_batched(&uri_list).await?;
 
     let snapshot = StateSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
+        scope: Some(scope),
+        captured_at_millis: Some(now_unix_millis()),
+        endpoint: Some(sanitize_endpoint(&rpc.profile.url)),
         entries,
     };
 
@@ -1089,44 +1586,74 @@ pub async fn state_snapshot(args: StateSnapshotArgs) -> Result<(), Box<dyn std::
 
 /// Execute `axp state diff`.
 pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = KeyClassifier::from_slices(&args.metadata_keys, &args.domain_keys)?;
+    let require_equals = parse_require_equals_args(&args.require_equals)?;
+
     let (before, after, mode) = match (&args.against, &args.before, &args.after) {
         (Some(before_path), None, None) => {
-            let raw_before = read_snapshot_file(before_path)?;
-            let before: BTreeMap<String, SnapshotEntry> =
-                if let Some(prefix) = args.prefix.as_deref() {
-                    raw_before
-                        .into_iter()
-                        .filter(|(uri, _)| uri.starts_with(prefix))
-                        .collect()
-                } else {
-                    raw_before
-                };
+            let parsed_before = read_snapshot_file_with_metadata(before_path)?;
             let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
             let mut rpc = StateRpcSession::open(profile_name.as_deref(), &args.client_opts)?;
 
-            let listed: BTreeSet<String> = rpc
-                .list_uris(args.prefix.as_deref())
-                .await?
-                .into_iter()
-                .collect();
-            let listed_vec: Vec<String> = listed.iter().cloned().collect();
-            let mut after = rpc.read_uris_batched(&listed_vec).await?;
-
-            // Read any in-scope baseline URI not returned by `state.list` (for example non-listed
-            // virtual URIs), treating `NOT_FOUND` as removed.
-            let missing_from_list: Vec<String> = before
-                .keys()
-                .filter(|uri| {
-                    !after.contains_key(*uri)
-                        && args
-                            .prefix
-                            .as_deref()
-                            .is_none_or(|prefix| uri.starts_with(prefix))
-                })
-                .cloned()
-                .collect();
-            rpc.read_remaining_ignore_not_found(&missing_from_list, &mut after)
-                .await?;
+            let (before, after) = if let Some(prefix) = args.prefix.as_deref() {
+                let filtered: BTreeMap<String, SnapshotEntry> = parsed_before
+                    .entries
+                    .into_iter()
+                    .filter(|(uri, _)| uri.starts_with(prefix))
+                    .collect();
+                let after = fetch_live_for_prefix(&mut rpc, &filtered, Some(prefix)).await?;
+                (filtered, after)
+            } else if let Some(scope) = parsed_before.scope {
+                match scope.mode {
+                    SnapshotScopeMode::Uris => {
+                        let scope_uris = scope.uris.ok_or_else(|| {
+                            CliUsageError(
+                                "invalid snapshot scope: mode `uris` requires `uris` list"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let uri_set: BTreeSet<String> = scope_uris.into_iter().collect();
+                        let uri_list: Vec<String> = uri_set.iter().cloned().collect();
+                        let before: BTreeMap<String, SnapshotEntry> = parsed_before
+                            .entries
+                            .into_iter()
+                            .filter(|(uri, _)| uri_set.contains(uri))
+                            .collect();
+                        let after = rpc.read_uris_batched_ignore_not_found(&uri_list).await?;
+                        (before, after)
+                    }
+                    SnapshotScopeMode::Prefix => {
+                        let prefix = scope.prefix.ok_or_else(|| {
+                            CliUsageError(
+                                "invalid snapshot scope: mode `prefix` requires `prefix`"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let filtered: BTreeMap<String, SnapshotEntry> = parsed_before
+                            .entries
+                            .into_iter()
+                            .filter(|(uri, _)| uri.starts_with(&prefix))
+                            .collect();
+                        let after =
+                            fetch_live_for_prefix(&mut rpc, &filtered, Some(&prefix)).await?;
+                        (filtered, after)
+                    }
+                    SnapshotScopeMode::All => {
+                        let after =
+                            fetch_live_for_prefix(&mut rpc, &parsed_before.entries, None).await?;
+                        (parsed_before.entries, after)
+                    }
+                }
+            } else if parsed_before.is_single_entry {
+                let single_uris: Vec<String> = parsed_before.entries.keys().cloned().collect();
+                let mut after = BTreeMap::new();
+                rpc.read_remaining_ignore_not_found(&single_uris, &mut after)
+                    .await?;
+                (parsed_before.entries, after)
+            } else {
+                let after = fetch_live_for_prefix(&mut rpc, &parsed_before.entries, None).await?;
+                (parsed_before.entries, after)
+            };
 
             (before, after, "live")
         }
@@ -1156,6 +1683,11 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
     let diff_opts = DiffOptions {
         require_changed: args.require_changed,
         require_unchanged: args.require_unchanged,
+        require_exists: args.require_exists,
+        require_absent: args.require_absent,
+        require_equals,
+        metadata_keys: args.metadata_keys,
+        domain_keys: args.domain_keys,
         expect_idempotent: args.expect_idempotent,
         allow_revision_only: args.allow_revision_only,
     };
@@ -1610,5 +2142,464 @@ mod tests {
             let err = atomic_write_user_file(&link, b"{\"x\":1}").unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn require_unchanged_truth_table() {
+        let before = snap(vec![
+            (
+                "state://app/a",
+                1,
+                json!({ "same": 1, "null_same": null, "changed": "x", "removed": "bye" }),
+            ),
+            ("state://app/b", 1, json!({ "keep": true })),
+        ]);
+        let after = snap(vec![
+            (
+                "state://app/a",
+                2,
+                json!({ "same": 1, "null_same": null, "changed": "y", "added": "hi" }),
+            ),
+            ("state://app/b", 1, json!({ "keep": true })),
+        ]);
+
+        // (Some(x), Some(x)) and (Some(null), Some(null)) -> PASS
+        let pass = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec![
+                    "state://app/a#/same".to_owned(),
+                    "state://app/a#/null_same".to_owned(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pass.ok, "unexpected failures: {:?}", pass.failures);
+        assert!(pass.assertions.iter().all(|a| a.passed));
+
+        // (Some(x), Some(y)) -> FAIL (changed)
+        let changed = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec!["state://app/a#/changed".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!changed.ok);
+        assert!(
+            changed.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("changed")
+        );
+
+        // (Some(x), None) -> FAIL (removed)
+        let removed = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec!["state://app/a#/removed".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!removed.ok);
+        assert!(
+            removed.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("removed")
+        );
+
+        // (None, Some(x)) -> FAIL (added)
+        let added = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec!["state://app/a#/added".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!added.ok);
+        assert!(
+            added.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("added")
+        );
+
+        // (None, None) -> FAIL (unresolved target)
+        let unresolved_ptr = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec!["state://app/a#/does_not_exist".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!unresolved_ptr.ok);
+        let reason = unresolved_ptr.assertions[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unresolved target")
+                && reason.contains("missing in both before and after snapshots"),
+            "unexpected reason: {reason}"
+        );
+
+        let unresolved_uri = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_unchanged: vec!["state://app/missing".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!unresolved_uri.ok);
+        assert!(
+            unresolved_uri.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("unresolved target")
+        );
+    }
+
+    #[test]
+    fn require_exists_absent_and_equals_assertions() {
+        let before = snap(vec![("state://app/a", 1, json!({ "n": 1 }))]);
+        let after = snap(vec![(
+            "state://app/a",
+            2,
+            json!({ "n": 2, "explicit_null": null, "label": "ok" }),
+        )]);
+
+        let pass = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_exists: vec![
+                    "state://app/a#/n".to_owned(),
+                    "state://app/a#/explicit_null".to_owned(),
+                ],
+                require_absent: vec![
+                    "state://app/a#/gone".to_owned(),
+                    "state://app/missing_uri".to_owned(),
+                ],
+                require_equals: vec![
+                    ("state://app/a#/n".to_owned(), json!(2)),
+                    ("state://app/a#/explicit_null".to_owned(), json!(null)),
+                    ("state://app/a#/label".to_owned(), json!("ok")),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pass.ok, "unexpected failures: {:?}", pass.failures);
+        assert!(pass.assertions.iter().all(|a| a.passed));
+
+        // Explicit null fails --require-absent; missing fails --require-exists; mismatch fails --require-equals.
+        let fail = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                require_exists: vec![
+                    "state://app/a#/gone".to_owned(),
+                    "state://app/missing_uri".to_owned(),
+                ],
+                require_absent: vec!["state://app/a#/explicit_null".to_owned()],
+                require_equals: vec![
+                    ("state://app/a#/n".to_owned(), json!(99)),
+                    ("state://app/a#/gone".to_owned(), json!(1)),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!fail.ok);
+        assert_eq!(fail.assertions.len(), 5);
+        assert!(fail.assertions.iter().all(|a| !a.passed));
+        assert!(
+            fail.assertions[3]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("actual 2, expected 99")
+        );
+
+        // Invalid JSON in --require-equals returns CliUsageError.
+        let err =
+            parse_require_equals_args(&["state://app/a#/n".to_owned(), "{not json".to_owned()])
+                .unwrap_err();
+        assert!(err.0.contains("invalid JSON value"));
+    }
+
+    #[test]
+    fn metadata_and_domain_key_overrides_and_conflict() {
+        let before = snap(vec![(
+            "state://app/orders",
+            1,
+            json!({
+                "invoice_seq": 1,
+                "order_seq": 1,
+                "playback_seq": 1,
+                "timestamp_format": "iso",
+                "updated_at_visibility": "hidden",
+                "custom_tick": 10,
+            }),
+        )]);
+        let after = snap(vec![(
+            "state://app/orders",
+            2,
+            json!({
+                "invoice_seq": 2,
+                "order_seq": 2,
+                "playback_seq": 2,
+                "timestamp_format": "rfc3339",
+                "updated_at_visibility": "shown",
+                "custom_tick": 11,
+            }),
+        )]);
+
+        // Without overrides, all 5 default patterns are metadata_only and custom_tick is domain.
+        let default_report =
+            diff_snapshots(&before, &after, "file", &DiffOptions::default()).unwrap();
+        assert_eq!(default_report.domain_diff_count, 1);
+        assert_eq!(default_report.metadata_only_diff_count, 5);
+
+        // Force invoice_seq to domain (case-insensitive) and custom_tick to metadata_only.
+        let override_report = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                domain_keys: vec![
+                    "INVOICE_SEQ".to_owned(),
+                    "order_seq".to_owned(),
+                    "playback_seq".to_owned(),
+                    "timestamp_format".to_owned(),
+                    "updated_at_visibility".to_owned(),
+                ],
+                metadata_keys: vec!["CUSTOM_TICK".to_owned()],
+                require_changed: vec!["state://app/orders#/invoice_seq".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            override_report.ok,
+            "unexpected failures: {:?}",
+            override_report.failures
+        );
+        assert_eq!(override_report.domain_diff_count, 5);
+        assert_eq!(override_report.metadata_only_diff_count, 1);
+
+        // Only custom_tick changing with --metadata-key custom_tick is revision_only.
+        let tick_before = snap(vec![("state://app/t", 1, json!({ "custom_tick": 1 }))]);
+        let tick_after = snap(vec![("state://app/t", 2, json!({ "custom_tick": 2 }))]);
+        let tick_report = diff_snapshots(
+            &tick_before,
+            &tick_after,
+            "file",
+            &DiffOptions {
+                metadata_keys: vec!["custom_tick".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!tick_report.ok);
+        assert!(tick_report.revision_only);
+        assert_eq!(tick_report.domain_diff_count, 0);
+        assert_eq!(tick_report.metadata_only_diff_count, 1);
+
+        // Conflicting key in both flags (case-insensitive) fails with CliUsageError.
+        let conflict = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                metadata_keys: vec!["custom_tick".to_owned()],
+                domain_keys: vec!["CUSTOM_TICK".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(conflict.0.contains("cannot appear in both"));
+    }
+
+    #[test]
+    fn parses_snapshot_scope_and_metadata_backward_compatibly() {
+        let scoped = json!({
+            "schema_version": 1,
+            "scope": {
+                "mode": "uris",
+                "uris": ["state://app/a", "state://app/b"],
+                "complete": true
+            },
+            "captured_at_millis": 1_700_000_000_000u64,
+            "endpoint": "http://127.0.0.1:9999",
+            "entries": {
+                "state://app/a": {
+                    "uri": "state://app/a",
+                    "content_type": "application/json",
+                    "revision": 1,
+                    "value": { "x": 1 }
+                }
+            }
+        });
+        let parsed = parse_snapshot_with_metadata(&scoped.to_string(), "scoped.json").unwrap();
+        assert!(!parsed.is_single_entry);
+        assert_eq!(parsed.captured_at_millis, Some(1_700_000_000_000u64));
+        assert_eq!(parsed.endpoint.as_deref(), Some("http://127.0.0.1:9999"));
+        assert_eq!(
+            parsed.scope,
+            Some(SnapshotScope {
+                mode: SnapshotScopeMode::Uris,
+                prefix: None,
+                uris: Some(vec!["state://app/a".to_owned(), "state://app/b".to_owned()]),
+                complete: true,
+            })
+        );
+
+        let legacy = json!({
+            "schema_version": 1,
+            "entries": {
+                "state://app/a": {
+                    "uri": "state://app/a",
+                    "content_type": "application/json",
+                    "revision": 1,
+                    "value": { "x": 1 }
+                }
+            }
+        });
+        let parsed_legacy =
+            parse_snapshot_with_metadata(&legacy.to_string(), "legacy.json").unwrap();
+        assert!(!parsed_legacy.is_single_entry);
+        assert!(parsed_legacy.scope.is_none());
+        assert!(parsed_legacy.captured_at_millis.is_none());
+        assert!(parsed_legacy.endpoint.is_none());
+
+        let single = json!({
+            "uri": "state://app/a",
+            "revision": 1,
+            "value": { "x": 1 }
+        });
+        let parsed_single =
+            parse_snapshot_with_metadata(&single.to_string(), "single.json").unwrap();
+        assert!(parsed_single.is_single_entry);
+        assert!(parsed_single.scope.is_none());
+    }
+
+    #[test]
+    fn sanitize_endpoint_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            sanitize_endpoint("https://user:secret@example.com:8443/axp?token=abc#frag"),
+            "https://example.com:8443/axp"
+        );
+        assert_eq!(
+            sanitize_endpoint("https://user:p@ss@example.com/axp?a=1"),
+            "https://example.com/axp"
+        );
+        assert_eq!(
+            sanitize_endpoint("http://example.com/path/@handle?token=secret#x"),
+            "http://example.com/path/@handle"
+        );
+        assert_eq!(
+            sanitize_endpoint("http://127.0.0.1:4321"),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(
+            sanitize_endpoint("unix:///tmp/user@host/axp.sock?foo=bar#baz"),
+            "unix:///tmp/user@host/axp.sock"
+        );
+        assert_eq!(
+            sanitize_endpoint("unix:/run/axp.sock?x=1#y"),
+            "unix:/run/axp.sock"
+        );
+    }
+
+    #[test]
+    fn explicit_metadata_key_classifies_primitive_array_elements() {
+        let before = snap(vec![(
+            "state://app/ticks",
+            1,
+            json!({ "custom_ticks": [1, 2], "audit_seq": [1, 2] }),
+        )]);
+        let after = snap(vec![(
+            "state://app/ticks",
+            2,
+            json!({ "custom_ticks": [1, 2, 3], "audit_seq": [1, 2, 3] }),
+        )]);
+        let report = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                metadata_keys: vec!["custom_ticks".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.ok);
+        // `custom_ticks` addition is metadata_only (explicit); `audit_seq` stays domain (heuristic).
+        assert_eq!(report.metadata_only_diff_count, 1);
+        assert_eq!(report.domain_diff_count, 1);
+        let diffs = &report.entries[0].diffs;
+        assert_eq!(
+            diffs
+                .iter()
+                .find(|d| d.pointer == "/custom_ticks/2")
+                .unwrap()
+                .classification,
+            DiffClassification::MetadataOnly
+        );
+        assert_eq!(
+            diffs
+                .iter()
+                .find(|d| d.pointer == "/audit_seq/2")
+                .unwrap()
+                .classification,
+            DiffClassification::Domain
+        );
+
+        // Object elements inside an explicit metadata-key array remain domain.
+        let obj_before = snap(vec![(
+            "state://app/ticks",
+            1,
+            json!({ "custom_ticks": [] }),
+        )]);
+        let obj_after = snap(vec![(
+            "state://app/ticks",
+            2,
+            json!({ "custom_ticks": [{ "label": "x" }] }),
+        )]);
+        let obj_report = diff_snapshots(
+            &obj_before,
+            &obj_after,
+            "file",
+            &DiffOptions {
+                metadata_keys: vec!["custom_ticks".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(obj_report.domain_diff_count, 1);
+        assert_eq!(obj_report.metadata_only_diff_count, 0);
     }
 }
