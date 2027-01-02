@@ -95,7 +95,7 @@ pub enum StateCommand {
     /// Capture host state entries into a portable JSON snapshot.
     Snapshot(client_state_cmd::StateSnapshotArgs),
     /// Diff two state snapshots or live state against a baseline snapshot.
-    Diff(client_state_cmd::StateDiffArgs),
+    Diff(Box<client_state_cmd::StateDiffArgs>),
 }
 
 /// Arguments for the `serve` subcommand.
@@ -502,7 +502,7 @@ pub fn run() -> std::process::ExitCode {
                 run_current_thread_client(
                     "state error",
                     json_errors,
-                    client_state_cmd::state_diff(args),
+                    client_state_cmd::state_diff(*args),
                     |_| std::process::ExitCode::FAILURE,
                 )
             }
