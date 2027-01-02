@@ -32,6 +32,9 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Interactive approval controls in the CLI: `axp run` exits with code `75` and structured JSON details when a job pauses for approval, `axp run --wait-approval` waits for an external decision, and `axp respond` approves or rejects a paused job and streams it to completion.
 - In-process tools can now read the calling session ID, job ID, and custom `x-*` session metadata passed when the session was opened.
 - Tools that return inline images now appear as native image content blocks over MCP, with malformed or oversized images stripped safely.
+- Full AXP `1.0` CLI commands: `axp discover`, `axp session info`, `axp session audit`, `axp session delegate`, `axp describe-batch`, `axp state list`, `axp state read`, `axp state read-batch`, `axp state watch`, `axp state snapshot`, `axp state diff` (with scope-aware `--require-absent`, `--require-unchanged`, `--require-changed`, `--require-exists`, `--require-equals`, `--expect-idempotent`, and `--metadata-key`/`--domain-key` overrides), `axp job status`, `axp job cancel`, `axp job attach`, `axp artifact put`, and `axp artifact get --range`.
+- Automation and execution controls across CLI commands: `--dry-run`, `--expected-revision`, `--idempotency-key`, `--detach`, `--jsonl`, `--strict-session`, `--timeout`, `--non-interactive`, structured JSON errors, preserved `revision` output, and default redaction of undo tokens unless `--expose-undo-token` is passed.
+- Optional per-session state access authorization for embedders across state listing, reading, batched reading, and live or replayed state subscriptions, with replay gap bounds scoped to authorized events.
 
 ### Changed
 
@@ -82,6 +85,9 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - HTTP `403 Forbidden` responses now include a structured error reason (`host_not_allowed`, `origin_not_allowed`, or `content_type_not_allowed`), and `Host` matching handles IPv6 addresses, default ports, and trailing dots.
 - `axp-client` now decodes structured JSON-RPC errors returned with non-2xx HTTP status codes instead of hiding them behind a generic `HttpStatus` error.
 - Session audit logs now enforce per-field, in-memory, and durable storage bounds with automatic compaction on startup, and completed job output payloads are released once read so long-lived sessions stay bounded in memory.
+- `session.close` now reports a durable store error instead of an unauthorized error, leaving the session open for retry.
+- Keeper-backed terminal channels now report close details using a single `exit_code` or signal name, matching direct terminal channels.
+- Sandboxed child processes on Unix now start with default signal dispositions instead of inheriting ignored signals from the parent server.
 
 ### Security
 
@@ -342,8 +348,8 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.7...HEAD
-[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.7
+[Unreleased]: https://github.com/axp-foundation/axp/compare/v1.0.0-beta.8...HEAD
+[1.0.0]: https://github.com/axp-foundation/axp/compare/v0.10.2...v1.0.0-beta.8
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0

@@ -80,7 +80,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 Rust 1.88 or later is required.
 
 ```bash
-cargo install axp-cli --version 1.0.0-beta.7
+cargo install axp-cli --version 1.0.0-beta.8
 ```
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
@@ -95,8 +95,8 @@ gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CL
 To embed AXP or call it from Rust, add the crates you need:
 
 ```bash
-cargo add axp-core@0.11.0-beta.7 axp-transport@0.11.0-beta.7   # runtime and HTTP server
-cargo add axp-client@1.0.0-beta.7                              # client
+cargo add axp-core@0.11.0-beta.8 axp-transport@0.11.0-beta.8   # runtime and HTTP server
+cargo add axp-client@1.0.0-beta.8                              # client
 ```
 
 | Crate | Version | Default features | Optional features |
@@ -119,11 +119,9 @@ Reusable agent skills for AXP live in [axp-skills](https://github.com/axp-founda
 Install `axp-cli` and the minimal starter skills (`axp-explore`, `axp-operate`):
 
 ```bash
-cargo install --git https://github.com/axp-foundation/axp axp-cli
+cargo install axp-cli --version 1.0.0-beta.8
 npx skills add axp-foundation/axp-skills --skill axp-explore --skill axp-operate
 ```
-
-Installing from Git builds the current `main` CLI with full `1.0` commands, including `state snapshot` and `state diff`.
 
 For app builders, also install `axp-prototype` and `axp-grill`:
 
