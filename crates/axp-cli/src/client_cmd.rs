@@ -3,6 +3,7 @@
 //! Persists the active session profile atomically with `0700`/`0600` permissions (never storing
 //! long-lived `bootstrap_token`s on disk) and runs on a single-threaded Tokio runtime.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,31 +11,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_client::Client;
 use axp_proto::{
-    ApprovalDecision, Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest,
-    JobEventFrame, JobId, JobPayload, JobRespondRequest, JobStartRequest, JobStatusProto,
-    JobStatusRequest, ResourceRef, SessionCloseRequest, SessionId, SessionOpenRequest,
+    ApprovalDecision, Capability, DescribeRequest, EnforcementTier, GrantReport, IndexRequest,
+    JobId, JobPayload, JobRespondRequest, JobStartRequest, NegotiatedProfile, ResourceRef,
+    SessionCloseRequest, SessionId, SessionLifecycle, SessionOpenRequest,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::client_error::JobExited;
+pub use crate::client_error::{
+    CliUsageError, is_cli_usage_error, is_silent_exit_error, run_exit_code,
+};
+use crate::client_error::{SessionExpiredError, resolve_timeout, with_timeout};
+use crate::client_job_cmd::stream_and_render_job;
+
 static PROFILE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// CLI usage or argument validation error mapped to process exit code `2`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliUsageError(pub String);
-
-impl std::fmt::Display for CliUsageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for CliUsageError {}
-
-/// Returns `true` when `err` is a [`CliUsageError`].
-pub fn is_cli_usage_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    err.downcast_ref::<CliUsageError>().is_some()
-}
 
 /// Validates a named CLI profile (`--profile` / `AXP_PROFILE`).
 pub fn validate_profile_name(raw: &str) -> Result<String, String> {
@@ -111,7 +102,7 @@ fn resolve_profile_name_with_env(
     }
 }
 
-fn resolve_profile_name(arg: Option<&str>) -> Result<Option<String>, CliUsageError> {
+pub(crate) fn resolve_profile_name(arg: Option<&str>) -> Result<Option<String>, CliUsageError> {
     resolve_profile_name_with_env(arg, std::env::var("AXP_PROFILE"))
 }
 
@@ -121,6 +112,18 @@ pub struct ProfileArg {
     /// Named CLI session profile (also read from AXP_PROFILE; isolates saved session state).
     #[arg(long = "profile", value_name = "NAME", value_parser = validate_profile_name)]
     pub profile: Option<String>,
+}
+
+/// Shared agent-friendly execution flags flattened into client subcommands.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ClientOpts {
+    /// Disable automatic local session reopen/retry on `UNAUTHORIZED`.
+    #[arg(long = "strict-session")]
+    pub strict_session: bool,
+
+    /// Optional request or stream timeout in seconds.
+    #[arg(long = "timeout", value_name = "SECS")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Arguments for `axp connect`.
@@ -213,6 +216,9 @@ pub struct IndexArgs {
 
     #[command(flatten)]
     pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
 }
 
 /// Arguments for `axp describe`.
@@ -227,6 +233,9 @@ pub struct DescribeArgs {
 
     #[command(flatten)]
     pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
 }
 
 /// Arguments for `axp run`.
@@ -243,9 +252,37 @@ pub struct RunArgs {
     #[arg(long = "wait-ms", default_value_t = 10_000)]
     pub wait_ms: u64,
 
+    /// Validate parameters and emit planned effects without executing work.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Optimistic-concurrency revision expected on the session before execution.
+    #[arg(long = "expected-revision", value_name = "REV")]
+    pub expected_revision: Option<String>,
+
+    /// Client-supplied idempotency key scoped to the session.
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+
+    /// Return `job_id` and immediate `job.start` fields without opening the SSE stream.
+    #[arg(long = "detach")]
+    pub detach: bool,
+
+    /// Stream each structured job event frame as one JSON object per line.
+    #[arg(long = "jsonl")]
+    pub jsonl: bool,
+
+    /// Include raw `undo_token` values in output (redacted by default).
+    #[arg(long = "expose-undo-token")]
+    pub expose_undo_token: bool,
+
     /// Stay attached while awaiting approval until the job finishes.
     #[arg(long = "wait-approval")]
     pub wait_approval: bool,
+
+    /// Never block waiting for human approval; exit with code 75 immediately on `awaiting_approval`.
+    #[arg(long = "non-interactive")]
+    pub non_interactive: bool,
 
     /// Emit raw JSON output.
     #[arg(long = "json")]
@@ -253,6 +290,9 @@ pub struct RunArgs {
 
     #[command(flatten)]
     pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
 }
 
 /// Arguments for `axp respond`.
@@ -288,12 +328,23 @@ pub struct RespondArgs {
     #[arg(long = "wait-approval")]
     pub wait_approval: bool,
 
+    /// Never block waiting for human approval; exit with code 75 immediately on `awaiting_approval`.
+    #[arg(long = "non-interactive")]
+    pub non_interactive: bool,
+
+    /// Include raw `undo_token` values in output (redacted by default).
+    #[arg(long = "expose-undo-token")]
+    pub expose_undo_token: bool,
+
     /// Emit raw JSON output.
     #[arg(long = "json")]
     pub json: bool,
 
     #[command(flatten)]
     pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
 }
 
 /// Subcommands under `axp artifact`.
@@ -301,6 +352,8 @@ pub struct RespondArgs {
 pub enum ArtifactCommand {
     /// Stream an artifact by SHA-256 ID with end-to-end digest verification.
     Get(ArtifactGetArgs),
+    /// Upload a local file as a content-addressed artifact.
+    Put(ArtifactPutArgs),
 }
 
 /// Arguments for `axp artifact get`.
@@ -313,6 +366,10 @@ pub struct ArtifactGetArgs {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
+    /// Optional HTTP `Range` header (e.g. `bytes=0-15`); skips whole-file SHA-256 verification.
+    #[arg(long = "range", value_name = "RANGE")]
+    pub range: Option<String>,
+
     /// Allow overwriting an existing `-o` file or writing binary bytes to a TTY stdout.
     #[arg(long = "force")]
     pub force: bool,
@@ -323,6 +380,38 @@ pub struct ArtifactGetArgs {
 
     #[command(flatten)]
     pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
+}
+
+/// Arguments for `axp artifact put`.
+#[derive(Debug, clap::Args)]
+pub struct ArtifactPutArgs {
+    /// Local file path to upload as an artifact.
+    pub path: PathBuf,
+
+    /// Media / MIME type stored with the artifact (default `application/octet-stream`).
+    #[arg(
+        long = "media-type",
+        value_name = "MIME",
+        default_value = "application/octet-stream"
+    )]
+    pub media_type: String,
+
+    /// Optional suggested filename (`x-axp-filename`).
+    #[arg(long = "filename", value_name = "NAME")]
+    pub filename: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
+
+    #[command(flatten)]
+    pub client_opts: ClientOpts,
 }
 
 /// Arguments for `axp disconnect`.
@@ -341,20 +430,32 @@ pub struct DisconnectArgs {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct SavedProfile {
-    url: String,
-    session_id: String,
-    cap_token: String,
+pub(crate) struct SavedProfile {
+    pub(crate) url: String,
+    pub(crate) session_id: String,
+    pub(crate) cap_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    protocol_version: Option<String>,
+    pub(crate) protocol_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    local_app: Option<String>,
+    pub(crate) local_app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace: Option<String>,
+    pub(crate) workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sandbox_tier: Option<EnforcementTier>,
+    pub(crate) sandbox_tier: Option<EnforcementTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    capabilities: Option<Vec<Capability>>,
+    pub(crate) capabilities: Option<Vec<Capability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) granted_tier: Option<EnforcementTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resources: Option<Vec<ResourceRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profiles: Option<BTreeMap<String, NegotiatedProfile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grants: Option<Vec<GrantReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle: Option<SessionLifecycle>,
 }
 
 impl std::fmt::Debug for SavedProfile {
@@ -363,10 +464,17 @@ impl std::fmt::Debug for SavedProfile {
             .field("url", &self.url)
             .field("session_id", &self.session_id)
             .field("cap_token", &"[REDACTED]")
+            .field("protocol_version", &self.protocol_version)
             .field("local_app", &self.local_app)
             .field("workspace", &self.workspace)
             .field("sandbox_tier", &self.sandbox_tier)
             .field("capabilities", &self.capabilities)
+            .field("granted_tier", &self.granted_tier)
+            .field("host_id", &self.host_id)
+            .field("resources", &self.resources)
+            .field("profiles", &self.profiles)
+            .field("grants", &self.grants)
+            .field("lifecycle", &self.lifecycle)
             .finish()
     }
 }
@@ -528,7 +636,10 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn save_profile(profile: &SavedProfile, profile_name: Option<&str>) -> io::Result<PathBuf> {
+pub(crate) fn save_profile(
+    profile: &SavedProfile,
+    profile_name: Option<&str>,
+) -> io::Result<PathBuf> {
     let base = state_base_dir()?;
     ensure_private_dir(&base)?;
     let path = match profile_name {
@@ -545,7 +656,9 @@ fn save_profile(profile: &SavedProfile, profile_name: Option<&str>) -> io::Resul
     Ok(path)
 }
 
-fn load_profile(profile_name: Option<&str>) -> Result<SavedProfile, Box<dyn std::error::Error>> {
+pub(crate) fn load_profile(
+    profile_name: Option<&str>,
+) -> Result<SavedProfile, Box<dyn std::error::Error>> {
     let path = profile_path(profile_name)?;
     let raw = fs::read(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -563,7 +676,7 @@ fn load_profile(profile_name: Option<&str>) -> Result<SavedProfile, Box<dyn std:
     Ok(serde_json::from_slice(&raw)?)
 }
 
-fn check_transport_security(url: &str, allow_insecure_http: bool) -> Result<(), String> {
+pub(crate) fn check_transport_security(url: &str, allow_insecure_http: bool) -> Result<(), String> {
     if url.starts_with("unix://") {
         #[cfg(unix)]
         {
@@ -726,6 +839,12 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         workspace: args.workspace,
         sandbox_tier: tier,
         capabilities: caps,
+        granted_tier: Some(session.granted_tier),
+        host_id: session.host_id.clone(),
+        resources: session.resources.clone(),
+        profiles: session.profiles.clone(),
+        grants: session.grants.clone(),
+        lifecycle: session.lifecycle.clone(),
     };
     save_profile(&profile, profile_name.as_deref())?;
 
@@ -776,7 +895,7 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn try_reopen_local_profile(
+pub(crate) async fn try_reopen_local_profile(
     profile: &SavedProfile,
     profile_name: Option<&str>,
 ) -> Result<Option<(Client, SavedProfile)>, Box<dyn std::error::Error>> {
@@ -809,12 +928,18 @@ async fn try_reopen_local_profile(
         workspace: profile.workspace.clone(),
         sandbox_tier: profile.sandbox_tier,
         capabilities: profile.capabilities.clone(),
+        granted_tier: Some(session.granted_tier),
+        host_id: session.host_id,
+        resources: session.resources,
+        profiles: session.profiles,
+        grants: session.grants,
+        lifecycle: session.lifecycle,
     };
     save_profile(&updated, profile_name)?;
     Ok(Some((conn.client, updated)))
 }
 
-fn is_unauthorized(err: &axp_client::Error) -> bool {
+pub(crate) fn is_unauthorized(err: &axp_client::Error) -> bool {
     matches!(
         err,
         axp_client::Error::HttpStatus(401)
@@ -825,12 +950,20 @@ fn is_unauthorized(err: &axp_client::Error) -> bool {
     )
 }
 
-fn client_from_profile(profile: &SavedProfile) -> Result<Client, Box<dyn std::error::Error>> {
+pub(crate) fn client_from_profile(
+    profile: &SavedProfile,
+) -> Result<Client, Box<dyn std::error::Error>> {
     let client = Client::new(&profile.url)?;
     if let Some(ver) = &profile.protocol_version {
         client.register_session_version(&SessionId(profile.session_id.clone()), ver);
     }
     Ok(client)
+}
+
+fn can_reopen_job_start(args: &RunArgs) -> bool {
+    !args.client_opts.strict_session
+        && args.idempotency_key.is_none()
+        && args.expected_revision.is_none()
 }
 
 /// Execute `axp index`.
@@ -848,23 +981,43 @@ pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
         req
     };
 
-    let resp = match client.index(&make_req(&profile)).await {
+    let resp = match with_timeout(
+        args.client_opts.timeout_secs,
+        "axp.index",
+        client.index(&make_req(&profile)),
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) =
-                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+        Err(err) => {
+            if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                && is_unauthorized(client_err)
             {
-                client = new_client;
-                profile = new_profile;
-                client.index(&make_req(&profile)).await?
+                if !args.client_opts.strict_session
+                    && let Some((new_client, new_profile)) =
+                        try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                {
+                    client = new_client;
+                    profile = new_profile;
+                    with_timeout(
+                        args.client_opts.timeout_secs,
+                        "axp.index",
+                        client.index(&make_req(&profile)),
+                    )
+                    .await?
+                } else {
+                    let client_err = *err
+                        .downcast::<axp_client::Error>()
+                        .expect("downcast checked above");
+                    return Err(Box::new(SessionExpiredError::from_client_error(
+                        client_err,
+                        "session expired or unauthorized",
+                    )));
+                }
             } else {
-                return Err(format!(
-                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
-                )
-                .into());
+                return Err(err);
             }
         }
-        Err(err) => return Err(err.into()),
     };
 
     if args.json {
@@ -896,136 +1049,67 @@ pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Erro
         )
     };
 
-    let detail = match client.describe(&make_req(&profile)).await {
+    let detail = match with_timeout(
+        args.client_opts.timeout_secs,
+        "axp.describe",
+        client.describe(&make_req(&profile)),
+    )
+    .await
+    {
         Ok(d) => d,
-        Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) =
-                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+        Err(err) => {
+            if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                && is_unauthorized(client_err)
             {
-                client = new_client;
-                profile = new_profile;
-                client.describe(&make_req(&profile)).await?
+                if !args.client_opts.strict_session
+                    && let Some((new_client, new_profile)) =
+                        try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                {
+                    client = new_client;
+                    profile = new_profile;
+                    with_timeout(
+                        args.client_opts.timeout_secs,
+                        "axp.describe",
+                        client.describe(&make_req(&profile)),
+                    )
+                    .await?
+                } else {
+                    let client_err = *err
+                        .downcast::<axp_client::Error>()
+                        .expect("downcast checked above");
+                    return Err(Box::new(SessionExpiredError::from_client_error(
+                        client_err,
+                        "session expired or unauthorized",
+                    )));
+                }
             } else {
-                return Err(format!(
-                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
-                )
-                .into());
+                return Err(err);
             }
         }
-        Err(err) => return Err(err.into()),
     };
 
     println!("{}", serde_json::to_string_pretty(&detail)?);
     Ok(())
 }
 
-/// A job that exited with a non-zero `code`. `axp run` exits with `code` when it is 1 to 255.
-#[derive(Debug)]
-pub struct JobExited {
-    /// Job identifier.
-    pub job_id: String,
-    /// Exit code the job reported.
-    pub code: i32,
-}
-
-impl std::fmt::Display for JobExited {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "job {} exited with code {}", self.job_id, self.code)
-    }
-}
-
-impl std::error::Error for JobExited {}
-
-impl JobExited {
-    /// Process exit code for this job: its own code from 1 to 255, else `1`.
-    pub fn process_exit_code(&self) -> std::process::ExitCode {
-        match u8::try_from(self.code) {
-            Ok(code) if code != 0 => std::process::ExitCode::from(code),
-            _ => std::process::ExitCode::FAILURE,
-        }
-    }
-}
-
-/// Process exit code returned when a job pauses awaiting approval without `--wait-approval`.
-pub const EXIT_CODE_AWAITING_APPROVAL: u8 = 75;
-
-fn format_awaiting_approval_notice(
-    job_id: &str,
-    approval_id: &str,
-    summary: &str,
-    profile_name: Option<&str>,
-) -> String {
-    let profile_flag = match profile_name {
-        Some(name) => format!(" --profile {name}"),
-        None => String::new(),
-    };
-    format!(
-        "job {job_id} paused awaiting approval (approval_id={approval_id}): {summary}; respond with `axp respond {job_id} {approval_id}{profile_flag} --approve` or `--reject`"
-    )
-}
-
-/// A job paused in `awaiting_approval`. Maps to [`EXIT_CODE_AWAITING_APPROVAL`] (`75`).
-#[derive(Debug, Clone)]
-pub struct JobAwaitingApproval {
-    /// Job identifier.
-    pub job_id: String,
-    /// Pending approval prompt identifier.
-    pub approval_id: String,
-    /// Human-readable summary of the pending action.
-    pub summary: String,
-    /// Active named CLI profile, if any.
-    pub profile_name: Option<String>,
-    /// When `true` (`--json` mode), the CLI suppresses the duplicate stderr error line.
-    pub silent: bool,
-}
-
-impl std::fmt::Display for JobAwaitingApproval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&format_awaiting_approval_notice(
-            &self.job_id,
-            &self.approval_id,
-            &self.summary,
-            self.profile_name.as_deref(),
-        ))
-    }
-}
-
-impl std::error::Error for JobAwaitingApproval {}
-
-/// Returns `true` when `err` should exit without printing a duplicate stderr error prefix.
-pub fn is_silent_exit_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    err.downcast_ref::<JobAwaitingApproval>()
-        .is_some_and(|e| e.silent)
-}
-
-/// Process exit code for an `axp run` / `axp respond` error: `2` for usage errors, `75` when
-/// paused awaiting approval, the job's own code when it exited, else `1`.
-pub fn run_exit_code(err: &(dyn std::error::Error + 'static)) -> std::process::ExitCode {
-    if is_cli_usage_error(err) {
-        return std::process::ExitCode::from(2);
-    }
-    if err.downcast_ref::<JobAwaitingApproval>().is_some() {
-        return std::process::ExitCode::from(EXIT_CODE_AWAITING_APPROVAL);
-    }
-    err.downcast_ref::<JobExited>().map_or(
-        std::process::ExitCode::FAILURE,
-        JobExited::process_exit_code,
-    )
-}
-
 /// Execute `axp run`.
 pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
-    let params_val: serde_json::Value = serde_json::from_str(&args.params)?;
+    let params_val: serde_json::Value = serde_json::from_str(&args.params)
+        .map_err(|e| CliUsageError(format!("invalid --params JSON: {e}")))?;
     if !params_val.is_object() {
-        return Err("--params must be a JSON object".into());
+        return Err(CliUsageError("--params must be a JSON object".to_owned()).into());
     }
+    let deadline = resolve_timeout(args.client_opts.timeout_secs)?
+        .map(|dur| (dur.as_secs(), tokio::time::Instant::now() + dur));
+    let can_reopen = can_reopen_job_start(&args);
+    let effective_wait_approval = args.wait_approval && !args.non_interactive;
 
     let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
-        JobStartRequest::new(
+        let mut req = JobStartRequest::new(
             SessionId(p.session_id.clone()),
             p.cap_token.clone(),
             JobPayload::Capability {
@@ -1033,26 +1117,56 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                 params: params_val.clone(),
             },
         )
-        .with_wait_ms(args.wait_ms)
+        .with_wait_ms(args.wait_ms);
+        if args.dry_run {
+            req.dry_run = true;
+        }
+        if let Some(rev) = &args.expected_revision {
+            req.expected_revision = Some(rev.clone());
+        }
+        if let Some(key) = &args.idempotency_key {
+            req.idempotency_key = Some(key.clone());
+        }
+        req
     };
 
-    let started = match client.start_job(&make_req(&profile)).await {
+    let started = match with_timeout(
+        args.client_opts.timeout_secs,
+        "job.start",
+        client.start_job(&make_req(&profile)),
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) =
-                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+        Err(err) => {
+            if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                && is_unauthorized(client_err)
             {
-                client = new_client;
-                profile = new_profile;
-                client.start_job(&make_req(&profile)).await?
+                if can_reopen
+                    && let Some((new_client, new_profile)) =
+                        try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                {
+                    client = new_client;
+                    profile = new_profile;
+                    with_timeout(
+                        args.client_opts.timeout_secs,
+                        "job.start",
+                        client.start_job(&make_req(&profile)),
+                    )
+                    .await?
+                } else {
+                    let client_err = *err
+                        .downcast::<axp_client::Error>()
+                        .expect("downcast checked above");
+                    return Err(Box::new(SessionExpiredError::from_client_error(
+                        client_err,
+                        "session expired or unauthorized",
+                    )));
+                }
             } else {
-                return Err(format!(
-                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
-                )
-                .into());
+                return Err(err);
             }
         }
-        Err(err) => return Err(err.into()),
     };
 
     stream_and_render_job(
@@ -1061,11 +1175,18 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         started.job_id,
         started.status,
         started.result,
+        started.revision,
+        started.undo_token,
         started.artifacts,
-        args.wait_approval,
+        effective_wait_approval,
         None,
         args.json,
+        args.jsonl,
+        args.expose_undo_token,
+        args.detach,
         profile_name.as_deref(),
+        deadline,
+        0,
     )
     .await
 }
@@ -1080,6 +1201,9 @@ pub async fn respond_job(args: RespondArgs) -> Result<(), Box<dyn std::error::Er
         ),
         None => None,
     };
+    let deadline = resolve_timeout(args.client_opts.timeout_secs)?
+        .map(|dur| (dur.as_secs(), tokio::time::Instant::now() + dur));
+    let effective_wait_approval = args.wait_approval && !args.non_interactive;
 
     let profile = load_profile(profile_name.as_deref())?;
     let client = client_from_profile(&profile)?;
@@ -1099,14 +1223,25 @@ pub async fn respond_job(args: RespondArgs) -> Result<(), Box<dyn std::error::Er
     req.input = input_val;
 
     // Never reopen a local profile on Unauthorized: a new session cannot own the existing job_id.
-    if let Err(err) = client.respond_job(&req).await {
-        if is_unauthorized(&err) {
-            return Err(format!(
-                "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
-            )
-            .into());
+    if let Err(err) = with_timeout(
+        args.client_opts.timeout_secs,
+        "job.respond",
+        client.respond_job(&req),
+    )
+    .await
+    {
+        if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+            && is_unauthorized(client_err)
+        {
+            let client_err = *err
+                .downcast::<axp_client::Error>()
+                .expect("downcast checked above");
+            return Err(Box::new(SessionExpiredError::from_client_error(
+                client_err,
+                "session expired or unauthorized",
+            )));
         }
-        return Err(err.into());
+        return Err(err);
     }
 
     stream_and_render_job(
@@ -1115,230 +1250,20 @@ pub async fn respond_job(args: RespondArgs) -> Result<(), Box<dyn std::error::Er
         job_id,
         None,
         None,
+        None,
+        None,
         Vec::new(),
-        args.wait_approval,
+        effective_wait_approval,
         Some(args.approval_id.as_str()),
         args.json,
+        false,
+        args.expose_undo_token,
+        false,
         profile_name.as_deref(),
+        deadline,
+        0,
     )
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_and_render_job(
-    client: &Client,
-    profile: &SavedProfile,
-    job_id: JobId,
-    mut final_status: Option<JobStatusProto>,
-    mut result_value: Option<serde_json::Value>,
-    mut artifacts: Vec<axp_proto::ArtifactRef>,
-    wait_approval: bool,
-    skip_approval_id: Option<&str>,
-    json: bool,
-    profile_name: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut logs = Vec::new();
-    let mut last_notified_approval_id: Option<String> = None;
-
-    let needs_stream = final_status.is_none()
-        || (result_value.is_none()
-            && !matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })))
-        || (wait_approval && matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })));
-
-    if wait_approval
-        && !json
-        && let Some(JobStatusProto::AwaitingApproval {
-            approval_id,
-            summary,
-        }) = &final_status
-    {
-        eprintln!(
-            "{}",
-            format_awaiting_approval_notice(&job_id.0, approval_id, summary, profile_name)
-        );
-        last_notified_approval_id = Some(approval_id.clone());
-    }
-
-    if needs_stream {
-        let mut stream = client
-            .attach_job_events_stream(&JobAttachRequest::new(
-                SessionId(profile.session_id.clone()),
-                profile.cap_token.clone(),
-                job_id.clone(),
-            ))
-            .await?;
-        while let Some(frame) = stream.next_event().await? {
-            match frame {
-                JobEventFrame::Log { data, .. } => {
-                    let bytes = STANDARD
-                        .decode(&data)
-                        .map_err(|e| format!("job {} sent unreadable output: {e}", job_id.0))?;
-                    logs.extend_from_slice(&bytes);
-                }
-                JobEventFrame::Result { value, .. } => {
-                    result_value = Some(value);
-                }
-                JobEventFrame::Artifact {
-                    artifact_id,
-                    media_type,
-                    byte_len,
-                    ..
-                } => {
-                    if !artifacts.iter().any(|a| a.artifact_id == artifact_id) {
-                        artifacts.push(axp_proto::ArtifactRef::new(
-                            artifact_id,
-                            media_type,
-                            byte_len,
-                        ));
-                    }
-                }
-                JobEventFrame::AwaitingApproval {
-                    approval_id,
-                    summary,
-                    ..
-                } => {
-                    if skip_approval_id == Some(approval_id.as_str()) {
-                        continue;
-                    }
-                    if skip_approval_id.is_some() && !wait_approval {
-                        let status_resp = client
-                            .job_status(&JobStatusRequest::new(
-                                SessionId(profile.session_id.clone()),
-                                profile.cap_token.clone(),
-                                job_id.clone(),
-                            ))
-                            .await?;
-                        let still_awaiting = matches!(
-                            &status_resp.status,
-                            JobStatusProto::AwaitingApproval {
-                                approval_id: cur,
-                                ..
-                            } if cur == &approval_id
-                        );
-                        if !still_awaiting {
-                            continue;
-                        }
-                    }
-                    if wait_approval {
-                        if !json
-                            && last_notified_approval_id.as_deref() != Some(approval_id.as_str())
-                        {
-                            eprintln!(
-                                "{}",
-                                format_awaiting_approval_notice(
-                                    &job_id.0,
-                                    &approval_id,
-                                    &summary,
-                                    profile_name
-                                )
-                            );
-                            last_notified_approval_id = Some(approval_id);
-                        }
-                        continue;
-                    }
-                    final_status = Some(JobStatusProto::AwaitingApproval {
-                        approval_id,
-                        summary,
-                    });
-                    break;
-                }
-                JobEventFrame::Terminal { status, .. } => {
-                    final_status = Some(status);
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if let Some(JobStatusProto::AwaitingApproval {
-        approval_id,
-        summary,
-    }) = &final_status
-    {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "job_id": job_id,
-                    "status": final_status,
-                    "approval_id": approval_id,
-                    "summary": summary,
-                    "result": result_value,
-                    "artifacts": artifacts,
-                    "logs": String::from_utf8_lossy(&logs),
-                }))?
-            );
-            return Err(JobAwaitingApproval {
-                job_id: job_id.0,
-                approval_id: approval_id.clone(),
-                summary: summary.clone(),
-                profile_name: profile_name.map(str::to_owned),
-                silent: true,
-            }
-            .into());
-        }
-        if !logs.is_empty() {
-            print!("{}", String::from_utf8_lossy(&logs));
-        }
-        for art in &artifacts {
-            println!(
-                "artifact: {} ({}, {} bytes)",
-                art.artifact_id, art.media_type, art.byte_len
-            );
-        }
-        return Err(JobAwaitingApproval {
-            job_id: job_id.0,
-            approval_id: approval_id.clone(),
-            summary: summary.clone(),
-            profile_name: profile_name.map(str::to_owned),
-            silent: false,
-        }
-        .into());
-    }
-
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "job_id": job_id,
-                "status": final_status,
-                "result": result_value,
-                "artifacts": artifacts,
-                "logs": String::from_utf8_lossy(&logs),
-            }))?
-        );
-    } else {
-        if !logs.is_empty() {
-            print!("{}", String::from_utf8_lossy(&logs));
-        }
-        if let Some(val) = &result_value {
-            println!("{}", serde_json::to_string_pretty(val)?);
-        }
-        for art in &artifacts {
-            println!(
-                "artifact: {} ({}, {} bytes)",
-                art.artifact_id, art.media_type, art.byte_len
-            );
-        }
-    }
-
-    match final_status {
-        Some(JobStatusProto::Exited { code: 0 }) => Ok(()),
-        Some(JobStatusProto::Exited { code }) => Err(JobExited {
-            job_id: job_id.0,
-            code,
-        }
-        .into()),
-        Some(JobStatusProto::Failed { reason, .. }) => {
-            Err(format!("job {} failed: {reason}", job_id.0).into())
-        }
-        Some(JobStatusProto::Killed) => Err(format!("job {} was killed", job_id.0).into()),
-        Some(JobStatusProto::Interrupted) => {
-            Err(format!("job {} was interrupted with unknown outcome", job_id.0).into())
-        }
-        other => Err(format!("job {} ended in unexpected state: {other:?}", job_id.0).into()),
-    }
 }
 
 /// Execute `axp artifact get`.
@@ -1350,11 +1275,99 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err("artifact ID must be a 64-character lowercase SHA-256 hex digest".into());
+        return Err(CliUsageError(
+            "artifact ID must be a 64-character lowercase SHA-256 hex digest".to_owned(),
+        )
+        .into());
     }
 
     let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
+
+    if let Some(range) = args.range.as_deref() {
+        let (ct, bytes) = match with_timeout(
+            args.client_opts.timeout_secs,
+            "artifact.get",
+            client.get_artifact_range(
+                &SessionId(profile.session_id.clone()),
+                &profile.cap_token,
+                &args.id,
+                range,
+            ),
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                    && is_unauthorized(client_err)
+                {
+                    if !args.client_opts.strict_session
+                        && let Some((new_client, new_profile)) =
+                            try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                    {
+                        client = new_client;
+                        profile = new_profile;
+                        with_timeout(
+                            args.client_opts.timeout_secs,
+                            "artifact.get",
+                            client.get_artifact_range(
+                                &SessionId(profile.session_id.clone()),
+                                &profile.cap_token,
+                                &args.id,
+                                range,
+                            ),
+                        )
+                        .await?
+                    } else {
+                        let client_err = *err
+                            .downcast::<axp_client::Error>()
+                            .expect("downcast checked above");
+                        return Err(Box::new(SessionExpiredError::from_client_error(
+                            client_err,
+                            "session expired or unauthorized",
+                        )));
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        if let Some(out_path) = &args.output {
+            write_artifact_output_file(out_path, args.force, &bytes)?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": args.id,
+                        "path": out_path.display().to_string(),
+                        "content_type": ct,
+                        "bytes": bytes.len(),
+                        "range": range,
+                        "sha256_verified": false,
+                    }))?
+                );
+            } else {
+                eprintln!(
+                    "Saved {} ({ct}, {} bytes, range={range})",
+                    out_path.display(),
+                    bytes.len()
+                );
+            }
+        } else {
+            if io::stdout().is_terminal() && !args.force {
+                return Err(
+                    "refusing to write raw artifact bytes to a terminal (pass -o <PATH> or --force)"
+                        .into(),
+                );
+            }
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+        return Ok(());
+    }
 
     if let Some(out_path) = &args.output {
         if let Ok(meta) = fs::symlink_metadata(out_path) {
@@ -1397,41 +1410,56 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
         };
 
         let mut tmp_file = open_tmp()?;
-        let first_res = client
-            .download_artifact_to_writer(
+        let first_res = with_timeout(
+            args.client_opts.timeout_secs,
+            "artifact.get",
+            client.download_artifact_to_writer(
                 &SessionId(profile.session_id.clone()),
                 &profile.cap_token,
                 &args.id,
                 &mut tmp_file,
-            )
-            .await;
+            ),
+        )
+        .await;
         let dl_res = match first_res {
             Ok(ok) => Ok(ok),
-            Err(err) if is_unauthorized(&err) => {
-                drop(tmp_file);
-                let _ = fs::remove_file(&tmp_path);
-                if let Some((new_client, new_profile)) =
-                    try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+            Err(err) => {
+                if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                    && is_unauthorized(client_err)
                 {
-                    client = new_client;
-                    profile = new_profile;
-                    tmp_file = open_tmp()?;
-                    client
-                        .download_artifact_to_writer(
-                            &SessionId(profile.session_id.clone()),
-                            &profile.cap_token,
-                            &args.id,
-                            &mut tmp_file,
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&tmp_path);
+                    if !args.client_opts.strict_session
+                        && let Some((new_client, new_profile)) =
+                            try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                    {
+                        client = new_client;
+                        profile = new_profile;
+                        tmp_file = open_tmp()?;
+                        with_timeout(
+                            args.client_opts.timeout_secs,
+                            "artifact.get",
+                            client.download_artifact_to_writer(
+                                &SessionId(profile.session_id.clone()),
+                                &profile.cap_token,
+                                &args.id,
+                                &mut tmp_file,
+                            ),
                         )
                         .await
+                    } else {
+                        let client_err = *err
+                            .downcast::<axp_client::Error>()
+                            .expect("downcast checked above");
+                        return Err(Box::new(SessionExpiredError::from_client_error(
+                            client_err,
+                            "session expired or unauthorized",
+                        )));
+                    }
                 } else {
-                    return Err(format!(
-                        "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
-                    )
-                    .into());
+                    Err(err)
                 }
             }
-            Err(err) => Err(err),
         };
 
         match dl_res {
@@ -1464,7 +1492,7 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
             Err(err) => {
                 drop(tmp_file);
                 let _ = fs::remove_file(&tmp_path);
-                Err(err.into())
+                Err(err)
             }
         }
     } else {
@@ -1475,41 +1503,160 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
             );
         }
         let mut stdout = io::stdout().lock();
-        match client
-            .download_artifact_to_writer(
+        match with_timeout(
+            args.client_opts.timeout_secs,
+            "artifact.get",
+            client.download_artifact_to_writer(
                 &SessionId(profile.session_id.clone()),
                 &profile.cap_token,
                 &args.id,
                 &mut stdout,
-            )
-            .await
+            ),
+        )
+        .await
         {
             Ok(_) => Ok(()),
-            Err(err) if is_unauthorized(&err) => {
-                if let Some((new_client, new_profile)) =
-                    try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+            Err(err) => {
+                if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                    && is_unauthorized(client_err)
+                {
+                    if !args.client_opts.strict_session
+                        && let Some((new_client, new_profile)) =
+                            try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                    {
+                        client = new_client;
+                        profile = new_profile;
+                        with_timeout(
+                            args.client_opts.timeout_secs,
+                            "artifact.get",
+                            client.download_artifact_to_writer(
+                                &SessionId(profile.session_id),
+                                &profile.cap_token,
+                                &args.id,
+                                &mut stdout,
+                            ),
+                        )
+                        .await?;
+                        Ok(())
+                    } else {
+                        let client_err = *err
+                            .downcast::<axp_client::Error>()
+                            .expect("downcast checked above");
+                        Err(Box::new(SessionExpiredError::from_client_error(
+                            client_err,
+                            "session expired or unauthorized",
+                        )))
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+fn write_artifact_output_file(
+    out_path: &Path,
+    force: bool,
+    bytes: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", out_path.display()).into());
+        }
+        if meta.is_dir() {
+            return Err(format!("output path {} is a directory", out_path.display()).into());
+        }
+        if !force {
+            return Err(format!(
+                "output path {} already exists (pass --force to overwrite)",
+                out_path.display()
+            )
+            .into());
+        }
+    }
+    atomic_write_private(out_path, bytes)?;
+    Ok(())
+}
+
+/// Execute `axp artifact put`.
+pub async fn artifact_put(args: ArtifactPutArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
+    let data = fs::read(&args.path)?;
+    let mut profile = load_profile(profile_name.as_deref())?;
+    let mut client = client_from_profile(&profile)?;
+
+    let do_put = |c: Client, p: &SavedProfile| {
+        let data = data.clone();
+        let media_type = args.media_type.clone();
+        let filename = args.filename.clone();
+        let session_id = SessionId(p.session_id.clone());
+        let cap_token = p.cap_token.clone();
+        async move {
+            match filename.as_deref() {
+                Some(name) => {
+                    c.put_artifact_with_filename(
+                        &session_id,
+                        &cap_token,
+                        &media_type,
+                        Some(name),
+                        data,
+                    )
+                    .await
+                }
+                None => {
+                    c.put_artifact(&session_id, &cap_token, &media_type, data)
+                        .await
+                }
+            }
+        }
+    };
+
+    let meta = match with_timeout(
+        args.client_opts.timeout_secs,
+        "artifact.put",
+        do_put(client.clone(), &profile),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(err) => {
+            if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                && is_unauthorized(client_err)
+            {
+                if !args.client_opts.strict_session
+                    && let Some((new_client, new_profile)) =
+                        try_reopen_local_profile(&profile, profile_name.as_deref()).await?
                 {
                     client = new_client;
                     profile = new_profile;
-                    client
-                        .download_artifact_to_writer(
-                            &SessionId(profile.session_id),
-                            &profile.cap_token,
-                            &args.id,
-                            &mut stdout,
-                        )
-                        .await?;
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                    with_timeout(
+                        args.client_opts.timeout_secs,
+                        "artifact.put",
+                        do_put(client.clone(), &profile),
                     )
-                    .into())
+                    .await?
+                } else {
+                    let client_err = *err
+                        .downcast::<axp_client::Error>()
+                        .expect("downcast checked above");
+                    return Err(Box::new(SessionExpiredError::from_client_error(
+                        client_err,
+                        "session expired or unauthorized",
+                    )));
                 }
+            } else {
+                return Err(err);
             }
-            Err(err) => Err(err.into()),
         }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&meta)?);
+    } else {
+        println!("{} ({}, {} bytes)", meta.id, meta.media_type, meta.byte_len);
     }
+    Ok(())
 }
 
 /// Execute `axp disconnect`.
@@ -1736,5 +1883,331 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn saved_profile_is_backward_compatible_and_redacts_cap_token() {
+        let legacy = r#"{
+            "url": "http://127.0.0.1:7300",
+            "session_id": "s_legacy",
+            "cap_token": "super-secret-token"
+        }"#;
+        let parsed: SavedProfile = serde_json::from_str(legacy).expect("legacy profile parses");
+        assert_eq!(parsed.session_id, "s_legacy");
+        assert_eq!(parsed.cap_token, "super-secret-token");
+        assert!(parsed.granted_tier.is_none());
+        assert!(parsed.host_id.is_none());
+        assert!(parsed.resources.is_none());
+        assert!(parsed.profiles.is_none());
+        assert!(parsed.grants.is_none());
+        assert!(parsed.lifecycle.is_none());
+
+        let dbg = format!("{parsed:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-token"));
+    }
+
+    #[test]
+    fn job_start_never_reopens_when_strict_or_idempotent_or_expected_revision() {
+        #[derive(Debug, Parser)]
+        struct TestRunCli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let plain = TestRunCli::try_parse_from(["run", "echo"]).expect("parse plain run");
+        assert!(can_reopen_job_start(&plain.args));
+
+        let strict =
+            TestRunCli::try_parse_from(["run", "echo", "--strict-session"]).expect("parse strict");
+        assert!(!can_reopen_job_start(&strict.args));
+
+        let idem = TestRunCli::try_parse_from(["run", "echo", "--idempotency-key", "k1"])
+            .expect("parse idempotency");
+        assert!(!can_reopen_job_start(&idem.args));
+
+        let rev = TestRunCli::try_parse_from(["run", "echo", "--expected-revision", "r1"])
+            .expect("parse expected revision");
+        assert!(!can_reopen_job_start(&rev.args));
+    }
+
+    #[test]
+    fn undo_token_redacted_by_default_and_exposed_with_flag() {
+        use axp_proto::JobEventFrame;
+
+        let mut obj = serde_json::Map::new();
+        crate::client_job_cmd::apply_undo_token_policy(&mut obj, Some("undo-secret"), false);
+        assert_eq!(
+            obj.get("undo_token_present"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(!obj.contains_key("undo_token"));
+
+        let mut exposed = serde_json::Map::new();
+        crate::client_job_cmd::apply_undo_token_policy(&mut exposed, Some("undo-secret"), true);
+        assert_eq!(
+            exposed.get("undo_token_present"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            exposed.get("undo_token"),
+            Some(&serde_json::Value::String("undo-secret".to_owned()))
+        );
+
+        let frame = JobEventFrame::Result {
+            job_id: JobId("j_1".to_owned()),
+            seq: 1,
+            ts_millis: 100,
+            value: serde_json::json!({ "ok": true }),
+            revision: Some("rev-2".to_owned()),
+            undo_token: Some("undo-secret".to_owned()),
+        };
+        let redacted_frame =
+            crate::client_job_cmd::job_event_frame_to_json(&frame, false).expect("serialize");
+        assert_eq!(redacted_frame["revision"], "rev-2");
+        assert_eq!(redacted_frame["undo_token_present"], true);
+        assert!(redacted_frame.get("undo_token").is_none());
+
+        let exposed_frame =
+            crate::client_job_cmd::job_event_frame_to_json(&frame, true).expect("serialize");
+        assert_eq!(exposed_frame["revision"], "rev-2");
+        assert_eq!(exposed_frame["undo_token"], "undo-secret");
+    }
+
+    #[test]
+    fn structured_json_errors_preserve_protocol_fields() {
+        use crate::client_error::{TimeoutError, structured_cli_error};
+
+        let detail = axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Conflict)
+            .with_retryable(true)
+            .with_details(serde_json::json!({ "current_revision": "r5" }));
+        let rpc_err = axp_client::Error::Rpc {
+            code: axp_transport::CONFLICT,
+            message: "revision mismatch".to_owned(),
+            data: Some(serde_json::to_value(&detail).expect("detail json")),
+        };
+        let structured = structured_cli_error(&rpc_err);
+        assert_eq!(structured.code, Some(axp_transport::CONFLICT));
+        assert_eq!(structured.kind, "conflict");
+        assert!(structured.retryable);
+        assert_eq!(structured.message, "revision mismatch");
+        assert_eq!(
+            structured.details,
+            Some(serde_json::json!({ "current_revision": "r5" }))
+        );
+
+        let wrapped = SessionExpiredError::from_client_error(
+            axp_client::Error::Rpc {
+                code: axp_transport::UNAUTHORIZED,
+                message: "unauthorized".to_owned(),
+                data: Some(
+                    serde_json::to_value(axp_proto::ErrorDetail::new(
+                        axp_proto::ErrorKind::Unauthorized,
+                    ))
+                    .expect("detail json"),
+                ),
+            },
+            "session expired",
+        );
+        let wrapped_s = structured_cli_error(&wrapped);
+        assert_eq!(wrapped_s.code, Some(axp_transport::UNAUTHORIZED));
+        assert_eq!(wrapped_s.kind, "unauthorized");
+        assert!(!wrapped_s.retryable);
+
+        let timeout = TimeoutError {
+            secs: 5,
+            operation: "state.list",
+        };
+        let timeout_s = structured_cli_error(&timeout);
+        assert_eq!(timeout_s.kind, "timeout");
+        assert!(timeout_s.retryable);
+
+        let usage = CliUsageError("bad flag".to_owned());
+        let usage_s = structured_cli_error(&usage);
+        assert_eq!(usage_s.kind, "invalid_params");
+        assert!(!usage_s.retryable);
+    }
+
+    #[test]
+    fn cli_parses_all_new_v1_subcommands() {
+        use crate::{Cli, Command, StateCommand};
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "discover", "http://127.0.0.1:7300", "--json"])
+                .expect("discover")
+                .command,
+            Some(Command::Discover(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "session", "info", "--json"])
+                .expect("session info")
+                .command,
+            Some(Command::Session { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "session",
+                "audit",
+                "--after-seq",
+                "2",
+                "--limit",
+                "10",
+                "--strict-session",
+                "--timeout",
+                "5",
+                "--json"
+            ])
+            .expect("session audit")
+            .command,
+            Some(Command::Session { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "session",
+                "delegate",
+                "--capability",
+                "tool:echo",
+                "--resource",
+                "workspace:ws1",
+                "--ttl-secs",
+                "60",
+                "--allow-in-process-providers",
+                "--save-profile",
+                "child",
+                "--json"
+            ])
+            .expect("session delegate")
+            .command,
+            Some(Command::Session { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "describe-batch", "a", "b", "--json"])
+                .expect("describe-batch")
+                .command,
+            Some(Command::DescribeBatch(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "state", "list", "--prefix", "state://", "--json"])
+                .expect("state list")
+                .command,
+            Some(Command::State {
+                command: StateCommand::List(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "state", "read", "state://app/x", "--json"])
+                .expect("state read")
+                .command,
+            Some(Command::State {
+                command: StateCommand::Read(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "state",
+                "read-batch",
+                "state://app/x",
+                "state://app/y",
+                "--json"
+            ])
+            .expect("state read-batch")
+            .command,
+            Some(Command::State {
+                command: StateCommand::ReadBatch(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "state",
+                "watch",
+                "--prefix",
+                "state://",
+                "--from-seq",
+                "0",
+                "--limit",
+                "1",
+                "--timeout",
+                "2",
+                "--jsonl"
+            ])
+            .expect("state watch")
+            .command,
+            Some(Command::State {
+                command: StateCommand::Watch(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "job", "status", "j_1", "--json"])
+                .expect("job status")
+                .command,
+            Some(Command::Job { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["axp", "job", "cancel", "j_1", "--json"])
+                .expect("job cancel")
+                .command,
+            Some(Command::Job { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "job",
+                "attach",
+                "j_1",
+                "--from-offset",
+                "0",
+                "--wait-approval",
+                "--non-interactive",
+                "--expose-undo-token",
+                "--timeout",
+                "5",
+                "--jsonl"
+            ])
+            .expect("job attach")
+            .command,
+            Some(Command::Job { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "artifact",
+                "put",
+                "file.bin",
+                "--media-type",
+                "text/plain",
+                "--filename",
+                "hello.txt",
+                "--strict-session",
+                "--timeout",
+                "5",
+                "--json"
+            ])
+            .expect("artifact put")
+            .command,
+            Some(Command::Artifact { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "axp",
+                "artifact",
+                "get",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--range",
+                "bytes=0-3",
+                "--strict-session",
+                "--timeout",
+                "5"
+            ])
+            .expect("artifact get range")
+            .command,
+            Some(Command::Artifact { .. })
+        ));
     }
 }

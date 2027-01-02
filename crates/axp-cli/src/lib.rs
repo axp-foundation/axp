@@ -3,6 +3,10 @@
 //! All logic lives here; `main.rs` is a one-liner that delegates to [`run`].
 
 mod client_cmd;
+mod client_error;
+mod client_job_cmd;
+mod client_session_cmd;
+mod client_state_cmd;
 mod demo;
 mod env_cmd;
 mod mcp_config;
@@ -21,17 +25,31 @@ pub struct Cli {
 pub enum Command {
     /// Run the AXP runtime as an HTTP (JSON-RPC + SSE) server.
     Serve(Box<ServeArgs>),
+    /// Fetch unauthenticated L0 endpoint discovery metadata from an AXP server.
+    Discover(client_session_cmd::DiscoverArgs),
     /// Connect to a local or remote AXP server and persist the active session profile.
     Connect(Box<client_cmd::ConnectArgs>),
+    /// Inspect saved session metadata, fetch audit events, or delegate attenuated child sessions.
+    Session {
+        #[command(subcommand)]
+        command: client_session_cmd::SessionCommand,
+    },
     /// List authorized capabilities on the active AXP session.
     Index(client_cmd::IndexArgs),
     /// Show the signature and schema for one capability on the active AXP session.
     Describe(client_cmd::DescribeArgs),
+    /// Show signatures and schemas for multiple capabilities in one batch.
+    DescribeBatch(client_session_cmd::DescribeBatchArgs),
     /// Run a capability on the active AXP session (waits inline or streams SSE).
     Run(client_cmd::RunArgs),
     /// Respond to a pending approval prompt for a paused job.
     Respond(client_cmd::RespondArgs),
-    /// Download artifacts from the active AXP session.
+    /// Query, cancel, or attach to jobs on the active AXP session.
+    Job {
+        #[command(subcommand)]
+        command: client_job_cmd::JobCommand,
+    },
+    /// Upload or download artifacts on the active AXP session.
     Artifact {
         #[command(subcommand)]
         command: client_cmd::ArtifactCommand,
@@ -43,7 +61,7 @@ pub enum Command {
         #[command(subcommand)]
         command: env_cmd::EnvCommand,
     },
-    /// Manage durable host state and keeper process trees.
+    /// Query or watch host state entries and manage keeper process trees.
     State {
         #[command(subcommand)]
         command: StateCommand,
@@ -65,6 +83,14 @@ pub enum StateCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List read-only host state summaries, optionally filtered by URI prefix.
+    List(client_state_cmd::StateListArgs),
+    /// Read a single host state entry by URI.
+    Read(client_state_cmd::StateReadArgs),
+    /// Read multiple host state entries by URI in one batch.
+    ReadBatch(client_state_cmd::StateReadBatchArgs),
+    /// Watch host state changes over SSE.
+    Watch(client_state_cmd::StateWatchArgs),
 }
 
 /// Arguments for the `serve` subcommand.
@@ -238,30 +264,152 @@ pub fn run() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Some(Command::Serve(args)) => run_async("server error", serve(*args)),
+        Some(Command::Discover(args)) => {
+            let json_errors = args.json;
+            run_current_thread_client(
+                "discover error",
+                json_errors,
+                client_session_cmd::discover(args),
+                |_| std::process::ExitCode::FAILURE,
+            )
+        }
         Some(Command::Connect(args)) => {
-            run_current_thread("connect error", client_cmd::connect(*args))
+            let json_errors = args.json;
+            run_current_thread_client(
+                "connect error",
+                json_errors,
+                client_cmd::connect(*args),
+                |_| std::process::ExitCode::FAILURE,
+            )
         }
-        Some(Command::Index(args)) => run_current_thread("index error", client_cmd::index(args)),
+        Some(Command::Session { command }) => match command {
+            client_session_cmd::SessionCommand::Info(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "session error",
+                    json_errors,
+                    client_session_cmd::session_info(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            client_session_cmd::SessionCommand::Audit(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "session error",
+                    json_errors,
+                    client_session_cmd::session_audit(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            client_session_cmd::SessionCommand::Delegate(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "session error",
+                    json_errors,
+                    client_session_cmd::session_delegate(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+        },
+        Some(Command::Index(args)) => {
+            let json_errors = args.json;
+            run_current_thread_client("index error", json_errors, client_cmd::index(args), |_| {
+                std::process::ExitCode::FAILURE
+            })
+        }
         Some(Command::Describe(args)) => {
-            run_current_thread("describe error", client_cmd::describe(args))
+            let json_errors = args.json;
+            run_current_thread_client(
+                "describe error",
+                json_errors,
+                client_cmd::describe(args),
+                |_| std::process::ExitCode::FAILURE,
+            )
         }
-        Some(Command::Run(args)) => run_current_thread_with(
-            "run error",
-            client_cmd::run_capability(args),
-            client_cmd::run_exit_code,
-        ),
-        Some(Command::Respond(args)) => run_current_thread_with(
-            "respond error",
-            client_cmd::respond_job(args),
-            client_cmd::run_exit_code,
-        ),
+        Some(Command::DescribeBatch(args)) => {
+            let json_errors = args.json;
+            run_current_thread_client(
+                "describe-batch error",
+                json_errors,
+                client_session_cmd::describe_batch(args),
+                |_| std::process::ExitCode::FAILURE,
+            )
+        }
+        Some(Command::Run(args)) => {
+            let json_errors = args.json || args.jsonl;
+            run_current_thread_client(
+                "run error",
+                json_errors,
+                client_cmd::run_capability(args),
+                client_cmd::run_exit_code,
+            )
+        }
+        Some(Command::Respond(args)) => {
+            let json_errors = args.json;
+            run_current_thread_client(
+                "respond error",
+                json_errors,
+                client_cmd::respond_job(args),
+                client_cmd::run_exit_code,
+            )
+        }
+        Some(Command::Job { command }) => match command {
+            client_job_cmd::JobCommand::Status(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "job error",
+                    json_errors,
+                    client_job_cmd::job_status(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            client_job_cmd::JobCommand::Cancel(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "job error",
+                    json_errors,
+                    client_job_cmd::job_cancel(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            client_job_cmd::JobCommand::Attach(args) => {
+                let json_errors = args.json || args.jsonl;
+                run_current_thread_client(
+                    "job error",
+                    json_errors,
+                    client_job_cmd::job_attach(args),
+                    client_cmd::run_exit_code,
+                )
+            }
+        },
         Some(Command::Artifact { command }) => match command {
             client_cmd::ArtifactCommand::Get(args) => {
-                run_current_thread("artifact error", client_cmd::artifact_get(args))
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "artifact error",
+                    json_errors,
+                    client_cmd::artifact_get(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            client_cmd::ArtifactCommand::Put(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "artifact error",
+                    json_errors,
+                    client_cmd::artifact_put(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
             }
         },
         Some(Command::Disconnect(args)) => {
-            run_current_thread("disconnect error", client_cmd::disconnect(args))
+            let json_errors = args.json;
+            run_current_thread_client(
+                "disconnect error",
+                json_errors,
+                client_cmd::disconnect(args),
+                |_| std::process::ExitCode::FAILURE,
+            )
         }
         Some(Command::Env { command }) => match env_cmd::run(command) {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -271,8 +419,10 @@ pub fn run() -> std::process::ExitCode {
             }
         },
         Some(Command::State { command }) => match command {
-            StateCommand::Stop { state_dir, json } => {
-                run_current_thread("state error", async move {
+            StateCommand::Stop { state_dir, json } => run_current_thread_client(
+                "state error",
+                json,
+                async move {
                     let report = axp_core::keeper::restart::stop_state_dir(&state_dir).await?;
                     if json {
                         let payload = serde_json::json!({
@@ -294,7 +444,44 @@ pub fn run() -> std::process::ExitCode {
                         );
                     }
                     Ok(())
-                })
+                },
+                |_| std::process::ExitCode::FAILURE,
+            ),
+            StateCommand::List(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_list(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            StateCommand::Read(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_read(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            StateCommand::ReadBatch(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_read_batch(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            StateCommand::Watch(args) => {
+                let json_errors = args.json || args.jsonl;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_watch(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
             }
         },
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
@@ -322,16 +509,9 @@ where
     }
 }
 
-fn run_current_thread<F>(err_prefix: &str, fut: F) -> std::process::ExitCode
-where
-    F: Future<Output = Result<(), Box<dyn std::error::Error>>>,
-{
-    run_current_thread_with(err_prefix, fut, |_| std::process::ExitCode::FAILURE)
-}
-
-/// Like [`run_current_thread`], with `exit_code` choosing the process exit code of an error.
-fn run_current_thread_with<F>(
+fn run_current_thread_client<F>(
     err_prefix: &str,
+    json_errors: bool,
     fut: F,
     exit_code: impl FnOnce(&(dyn std::error::Error + 'static)) -> std::process::ExitCode,
 ) -> std::process::ExitCode
@@ -344,7 +524,11 @@ where
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("failed to start async runtime: {e}");
+            if json_errors {
+                eprintln!("{}", client_error::format_structured_error_json(&e));
+            } else {
+                eprintln!("failed to start async runtime: {e}");
+            }
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -352,7 +536,11 @@ where
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             if !client_cmd::is_silent_exit_error(e.as_ref()) {
-                eprintln!("{err_prefix}: {e}");
+                if json_errors {
+                    eprintln!("{}", client_error::format_structured_error_json(e.as_ref()));
+                } else {
+                    eprintln!("{err_prefix}: {e}");
+                }
             }
             if client_cmd::is_cli_usage_error(e.as_ref()) {
                 std::process::ExitCode::from(2)
