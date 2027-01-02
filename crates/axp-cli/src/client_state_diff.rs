@@ -277,6 +277,37 @@ pub struct AssertionResult {
     pub reason: Option<String>,
 }
 
+/// Check whether a complete snapshot scope covers the given URI.
+pub fn scope_covers_uri(scope: &SnapshotScope, uri: &str) -> bool {
+    if !scope.complete {
+        return false;
+    }
+    match scope.mode {
+        SnapshotScopeMode::All => true,
+        SnapshotScopeMode::Prefix => scope.prefix.as_deref().is_some_and(|p| uri.starts_with(p)),
+        SnapshotScopeMode::Uris => scope
+            .uris
+            .as_ref()
+            .is_some_and(|uris| uris.iter().any(|u| u == uri)),
+    }
+}
+
+fn observed_scope_from_parsed(parsed: &ParsedSnapshot) -> Option<SnapshotScope> {
+    if let Some(scope) = &parsed.scope {
+        return Some(scope.clone());
+    }
+    if parsed.is_single_entry {
+        let single_uris: Vec<String> = parsed.entries.keys().cloned().collect();
+        return Some(SnapshotScope {
+            mode: SnapshotScopeMode::Uris,
+            prefix: None,
+            uris: Some(single_uris),
+            complete: true,
+        });
+    }
+    None
+}
+
 /// Options controlling `axp state diff` assertion evaluation and key classification.
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
@@ -289,6 +320,7 @@ pub struct DiffOptions {
     pub domain_keys: Vec<String>,
     pub expect_idempotent: bool,
     pub allow_revision_only: bool,
+    pub observed_scope: Option<SnapshotScope>,
 }
 
 /// Structured output emitted by `axp state diff`.
@@ -659,10 +691,6 @@ fn read_snapshot_file_with_metadata(path: &Path) -> Result<ParsedSnapshot, CliUs
     parse_snapshot_with_metadata(&raw, &path.display().to_string())
 }
 
-fn read_snapshot_file(path: &Path) -> Result<BTreeMap<String, SnapshotEntry>, CliUsageError> {
-    read_snapshot_file_with_metadata(path).map(|p| p.entries)
-}
-
 fn parse_require_equals_args(raw: &[String]) -> Result<Vec<(String, Value)>, CliUsageError> {
     let (pairs, remainder) = raw.as_chunks::<2>();
     if !remainder.is_empty() {
@@ -790,6 +818,46 @@ fn check_target_unchanged(
         (None, Some(_)) => Err(format!("required unchanged target `{raw_target}` added")),
         (None, None) => Err(format!(
             "unresolved target `{raw_target}`: missing in both before and after snapshots"
+        )),
+    }
+}
+
+fn check_require_absent(
+    before: &BTreeMap<String, SnapshotEntry>,
+    after: &BTreeMap<String, SnapshotEntry>,
+    observed_scope: Option<&SnapshotScope>,
+    target: &TargetRef,
+    raw_target: &str,
+) -> Result<(), String> {
+    if let Some(entry) = after.get(&target.uri) {
+        return match resolve_pointer(&entry.value, &target.pointer) {
+            None => Ok(()),
+            Some(actual) => Err(format!(
+                "required absent target `{raw_target}` exists in after snapshot with value {actual}"
+            )),
+        };
+    }
+
+    if observed_scope.is_some_and(|s| scope_covers_uri(s, &target.uri)) {
+        return Ok(());
+    }
+
+    if before.contains_key(&target.uri) && observed_scope.is_none() {
+        return Ok(());
+    }
+
+    match observed_scope {
+        None => Err(format!(
+            "unresolved target `{raw_target}`: snapshot has no scope metadata to confirm URI `{}` is absent",
+            target.uri
+        )),
+        Some(scope) if !scope.complete => Err(format!(
+            "unresolved target `{raw_target}`: observed snapshot scope is incomplete for URI `{}`",
+            target.uri
+        )),
+        Some(_) => Err(format!(
+            "unresolved target `{raw_target}`: URI `{}` is outside the observed snapshot scope",
+            target.uri
         )),
     }
 }
@@ -992,27 +1060,30 @@ pub fn diff_snapshots(
 
     for raw_target in &opts.require_absent {
         let target = resolve_target(raw_target, &all_uris)?;
-        let found = after
-            .get(&target.uri)
-            .and_then(|e| resolve_pointer(&e.value, &target.pointer));
-        if let Some(actual) = found {
-            let reason = format!(
-                "required absent target `{raw_target}` exists in after snapshot with value {actual}"
-            );
-            failures.push(reason.clone());
-            assertions.push(AssertionResult {
-                kind: "require_absent".to_owned(),
-                target: raw_target.clone(),
-                passed: false,
-                reason: Some(reason),
-            });
-        } else {
-            assertions.push(AssertionResult {
-                kind: "require_absent".to_owned(),
-                target: raw_target.clone(),
-                passed: true,
-                reason: None,
-            });
+        match check_require_absent(
+            before,
+            after,
+            opts.observed_scope.as_ref(),
+            &target,
+            raw_target,
+        ) {
+            Ok(()) => {
+                assertions.push(AssertionResult {
+                    kind: "require_absent".to_owned(),
+                    target: raw_target.clone(),
+                    passed: true,
+                    reason: None,
+                });
+            }
+            Err(reason) => {
+                failures.push(reason.clone());
+                assertions.push(AssertionResult {
+                    kind: "require_absent".to_owned(),
+                    target: raw_target.clone(),
+                    passed: false,
+                    reason: Some(reason),
+                });
+            }
         }
     }
 
@@ -1589,30 +1660,36 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
     let _ = KeyClassifier::from_slices(&args.metadata_keys, &args.domain_keys)?;
     let require_equals = parse_require_equals_args(&args.require_equals)?;
 
-    let (before, after, mode) = match (&args.against, &args.before, &args.after) {
+    let (before, after, mode, observed_scope) = match (&args.against, &args.before, &args.after) {
         (Some(before_path), None, None) => {
             let parsed_before = read_snapshot_file_with_metadata(before_path)?;
             let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
             let mut rpc = StateRpcSession::open(profile_name.as_deref(), &args.client_opts)?;
 
-            let (before, after) = if let Some(prefix) = args.prefix.as_deref() {
+            let (before, after, observed_scope) = if let Some(prefix) = args.prefix.as_deref() {
                 let filtered: BTreeMap<String, SnapshotEntry> = parsed_before
                     .entries
                     .into_iter()
                     .filter(|(uri, _)| uri.starts_with(prefix))
                     .collect();
                 let after = fetch_live_for_prefix(&mut rpc, &filtered, Some(prefix)).await?;
-                (filtered, after)
+                let scope = SnapshotScope {
+                    mode: SnapshotScopeMode::Prefix,
+                    prefix: Some(prefix.to_owned()),
+                    uris: None,
+                    complete: true,
+                };
+                (filtered, after, Some(scope))
             } else if let Some(scope) = parsed_before.scope {
-                match scope.mode {
+                let (before, after) = match scope.mode {
                     SnapshotScopeMode::Uris => {
-                        let scope_uris = scope.uris.ok_or_else(|| {
+                        let scope_uris = scope.uris.as_ref().ok_or_else(|| {
                             CliUsageError(
                                 "invalid snapshot scope: mode `uris` requires `uris` list"
                                     .to_owned(),
                             )
                         })?;
-                        let uri_set: BTreeSet<String> = scope_uris.into_iter().collect();
+                        let uri_set: BTreeSet<String> = scope_uris.iter().cloned().collect();
                         let uri_list: Vec<String> = uri_set.iter().cloned().collect();
                         let before: BTreeMap<String, SnapshotEntry> = parsed_before
                             .entries
@@ -1623,7 +1700,7 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
                         (before, after)
                     }
                     SnapshotScopeMode::Prefix => {
-                        let prefix = scope.prefix.ok_or_else(|| {
+                        let prefix = scope.prefix.as_deref().ok_or_else(|| {
                             CliUsageError(
                                 "invalid snapshot scope: mode `prefix` requires `prefix`"
                                     .to_owned(),
@@ -1632,10 +1709,10 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
                         let filtered: BTreeMap<String, SnapshotEntry> = parsed_before
                             .entries
                             .into_iter()
-                            .filter(|(uri, _)| uri.starts_with(&prefix))
+                            .filter(|(uri, _)| uri.starts_with(prefix))
                             .collect();
                         let after =
-                            fetch_live_for_prefix(&mut rpc, &filtered, Some(&prefix)).await?;
+                            fetch_live_for_prefix(&mut rpc, &filtered, Some(prefix)).await?;
                         (filtered, after)
                     }
                     SnapshotScopeMode::All => {
@@ -1643,19 +1720,32 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
                             fetch_live_for_prefix(&mut rpc, &parsed_before.entries, None).await?;
                         (parsed_before.entries, after)
                     }
-                }
+                };
+                (before, after, Some(scope))
             } else if parsed_before.is_single_entry {
                 let single_uris: Vec<String> = parsed_before.entries.keys().cloned().collect();
                 let mut after = BTreeMap::new();
                 rpc.read_remaining_ignore_not_found(&single_uris, &mut after)
                     .await?;
-                (parsed_before.entries, after)
+                let scope = SnapshotScope {
+                    mode: SnapshotScopeMode::Uris,
+                    prefix: None,
+                    uris: Some(single_uris),
+                    complete: true,
+                };
+                (parsed_before.entries, after, Some(scope))
             } else {
                 let after = fetch_live_for_prefix(&mut rpc, &parsed_before.entries, None).await?;
-                (parsed_before.entries, after)
+                let scope = SnapshotScope {
+                    mode: SnapshotScopeMode::All,
+                    prefix: None,
+                    uris: None,
+                    complete: true,
+                };
+                (parsed_before.entries, after, Some(scope))
             };
 
-            (before, after, "live")
+            (before, after, "live", observed_scope)
         }
         (None, Some(before_path), Some(after_path)) => {
             if args.prefix.is_some() {
@@ -1663,9 +1753,15 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
                     "--prefix is only valid with --against".to_owned(),
                 )));
             }
-            let before = read_snapshot_file(before_path)?;
-            let after = read_snapshot_file(after_path)?;
-            (before, after, "file")
+            let parsed_before = read_snapshot_file_with_metadata(before_path)?;
+            let parsed_after = read_snapshot_file_with_metadata(after_path)?;
+            let observed_scope = observed_scope_from_parsed(&parsed_after);
+            (
+                parsed_before.entries,
+                parsed_after.entries,
+                "file",
+                observed_scope,
+            )
         }
         (None, Some(_), None) => {
             return Err(Box::new(CliUsageError(
@@ -1690,6 +1786,7 @@ pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::E
         domain_keys: args.domain_keys,
         expect_idempotent: args.expect_idempotent,
         allow_revision_only: args.allow_revision_only,
+        observed_scope,
     };
     let report = diff_snapshots(&before, &after, mode, &diff_opts)?;
 
@@ -2306,6 +2403,12 @@ mod tests {
                     ("state://app/a#/explicit_null".to_owned(), json!(null)),
                     ("state://app/a#/label".to_owned(), json!("ok")),
                 ],
+                observed_scope: Some(SnapshotScope {
+                    mode: SnapshotScopeMode::All,
+                    prefix: None,
+                    uris: None,
+                    complete: true,
+                }),
                 ..Default::default()
             },
         )
@@ -2601,5 +2704,379 @@ mod tests {
         .unwrap();
         assert_eq!(obj_report.domain_diff_count, 1);
         assert_eq!(obj_report.metadata_only_diff_count, 0);
+    }
+
+    #[test]
+    fn scope_covers_uri_handles_all_modes_and_incomplete() {
+        let all_complete = SnapshotScope {
+            mode: SnapshotScopeMode::All,
+            prefix: None,
+            uris: None,
+            complete: true,
+        };
+        assert!(scope_covers_uri(&all_complete, "state://app/anything"));
+
+        let all_incomplete = SnapshotScope {
+            complete: false,
+            ..all_complete
+        };
+        assert!(!scope_covers_uri(&all_incomplete, "state://app/anything"));
+
+        let prefix_complete = SnapshotScope {
+            mode: SnapshotScopeMode::Prefix,
+            prefix: Some("state://app/devices/".to_owned()),
+            uris: None,
+            complete: true,
+        };
+        assert!(scope_covers_uri(&prefix_complete, "state://app/devices/1"));
+        assert!(!scope_covers_uri(&prefix_complete, "state://app/other"));
+
+        let prefix_incomplete = SnapshotScope {
+            complete: false,
+            ..prefix_complete
+        };
+        assert!(!scope_covers_uri(
+            &prefix_incomplete,
+            "state://app/devices/1"
+        ));
+
+        let prefix_missing = SnapshotScope {
+            mode: SnapshotScopeMode::Prefix,
+            prefix: None,
+            uris: None,
+            complete: true,
+        };
+        assert!(!scope_covers_uri(&prefix_missing, "state://app/devices/1"));
+
+        let uris_complete = SnapshotScope {
+            mode: SnapshotScopeMode::Uris,
+            prefix: None,
+            uris: Some(vec!["state://app/a".to_owned()]),
+            complete: true,
+        };
+        assert!(scope_covers_uri(&uris_complete, "state://app/a"));
+        assert!(!scope_covers_uri(&uris_complete, "state://app/b"));
+
+        let uris_incomplete = SnapshotScope {
+            complete: false,
+            ..uris_complete
+        };
+        assert!(!scope_covers_uri(&uris_incomplete, "state://app/a"));
+
+        // Unknown mode fails closed during deserialization.
+        let unknown_mode = json!({
+            "mode": "wildcard",
+            "complete": true
+        });
+        assert!(serde_json::from_value::<SnapshotScope>(unknown_mode).is_err());
+    }
+
+    #[test]
+    fn require_absent_scope_aware_truth_table() {
+        let before = snap(vec![(
+            "state://app/settings",
+            1,
+            json!({ "theme": "dark", "note": null }),
+        )]);
+        let after = snap(vec![(
+            "state://app/settings",
+            1,
+            json!({ "theme": "dark", "note": null }),
+        )]);
+        let uris_scope = SnapshotScope {
+            mode: SnapshotScopeMode::Uris,
+            prefix: None,
+            uris: Some(vec![
+                "state://app/settings".to_owned(),
+                "state://app/deleted".to_owned(),
+            ]),
+            complete: true,
+        };
+
+        // 1. Observed document, field absent -> PASS.
+        let field_absent = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/settings#/missing".to_owned()],
+                observed_scope: Some(uris_scope.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            field_absent.ok,
+            "unexpected failures: {:?}",
+            field_absent.failures
+        );
+        assert!(field_absent.assertions[0].passed);
+
+        // 2. Observed document, field explicit null -> FAIL.
+        let field_null = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/settings#/note".to_owned()],
+                observed_scope: Some(uris_scope.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!field_null.ok);
+        assert!(!field_null.assertions[0].passed);
+        assert!(
+            field_null.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("null")
+        );
+
+        // 3. Observed URI in mode "uris" confirmed absent -> PASS.
+        let uri_in_scope_absent = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/deleted".to_owned()],
+                observed_scope: Some(uris_scope.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            uri_in_scope_absent.ok,
+            "unexpected failures: {:?}",
+            uri_in_scope_absent.failures
+        );
+        assert!(uri_in_scope_absent.assertions[0].passed);
+
+        // 4. URI outside mode "uris" -> FAIL (unresolved).
+        let outside_uris = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/other".to_owned()],
+                observed_scope: Some(uris_scope),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!outside_uris.ok);
+        let reason = outside_uris.assertions[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unresolved target")
+                && reason.contains("outside the observed snapshot scope"),
+            "unexpected reason: {reason}"
+        );
+
+        // 5. URI outside mode "prefix" -> FAIL (unresolved).
+        let outside_prefix = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/other".to_owned()],
+                observed_scope: Some(SnapshotScope {
+                    mode: SnapshotScopeMode::Prefix,
+                    prefix: Some("state://app/devices/".to_owned()),
+                    uris: None,
+                    complete: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!outside_prefix.ok);
+        let reason = outside_prefix.assertions[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unresolved target")
+                && reason.contains("outside the observed snapshot scope"),
+            "unexpected reason: {reason}"
+        );
+
+        // 6. complete: false snapshot -> FAIL (unresolved).
+        let incomplete = diff_snapshots(
+            &before,
+            &after,
+            "live",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/deleted".to_owned()],
+                observed_scope: Some(SnapshotScope {
+                    mode: SnapshotScopeMode::Uris,
+                    prefix: None,
+                    uris: Some(vec!["state://app/deleted".to_owned()]),
+                    complete: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!incomplete.ok);
+        let reason = incomplete.assertions[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unresolved target") && reason.contains("incomplete"),
+            "unexpected reason: {reason}"
+        );
+
+        // 7. Offline comparison of two partial snapshots (mode "uris" and single state.read entry)
+        // with out-of-scope --require-absent -> FAIL (unresolved).
+        let partial_json = json!({
+            "schema_version": 1,
+            "scope": {
+                "mode": "uris",
+                "uris": ["state://app/settings"],
+                "complete": true
+            },
+            "entries": {
+                "state://app/settings": {
+                    "uri": "state://app/settings",
+                    "content_type": "application/json",
+                    "revision": 1,
+                    "value": { "theme": "dark" }
+                }
+            }
+        });
+        let p_before = parse_snapshot_with_metadata(&partial_json.to_string(), "b.json").unwrap();
+        let p_after = parse_snapshot_with_metadata(&partial_json.to_string(), "a.json").unwrap();
+        let offline_partial = diff_snapshots(
+            &p_before.entries,
+            &p_after.entries,
+            "file",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/other".to_owned()],
+                observed_scope: observed_scope_from_parsed(&p_after),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!offline_partial.ok);
+        assert!(
+            offline_partial.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("unresolved target")
+        );
+
+        let single_json = json!({
+            "uri": "state://app/settings",
+            "revision": 1,
+            "value": { "theme": "dark" }
+        });
+        let s_before = parse_snapshot_with_metadata(&single_json.to_string(), "sb.json").unwrap();
+        let s_after = parse_snapshot_with_metadata(&single_json.to_string(), "sa.json").unwrap();
+        let offline_single = diff_snapshots(
+            &s_before.entries,
+            &s_after.entries,
+            "file",
+            &DiffOptions {
+                expect_idempotent: true,
+                require_absent: vec!["state://app/other".to_owned()],
+                observed_scope: observed_scope_from_parsed(&s_after),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!offline_single.ok);
+        assert!(
+            offline_single.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("unresolved target")
+        );
+
+        // Single-entry `before` removed when `after` is a different single-entry URI -> FAIL (unresolved).
+        let other_single_json = json!({
+            "uri": "state://app/other",
+            "revision": 1,
+            "value": { "ok": true }
+        });
+        let s_other =
+            parse_snapshot_with_metadata(&other_single_json.to_string(), "other.json").unwrap();
+        let cross_single = diff_snapshots(
+            &s_before.entries,
+            &s_other.entries,
+            "file",
+            &DiffOptions {
+                require_absent: vec!["state://app/settings".to_owned()],
+                observed_scope: observed_scope_from_parsed(&s_other),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cross_single.ok);
+        assert!(
+            cross_single.assertions[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("unresolved target")
+        );
+
+        // 8. Legacy unscoped flat map: unknown URI -> FAIL (unresolved); URI in before and removed in after -> PASS.
+        let legacy_before = json!({
+            "entries": {
+                "state://app/settings": {
+                    "uri": "state://app/settings",
+                    "content_type": "application/json",
+                    "revision": 1,
+                    "value": { "theme": "dark" }
+                }
+            }
+        });
+        let legacy_after = json!({
+            "entries": {}
+        });
+        let lb = parse_snapshot_with_metadata(&legacy_before.to_string(), "lb.json").unwrap();
+        let la = parse_snapshot_with_metadata(&legacy_after.to_string(), "la.json").unwrap();
+        assert!(observed_scope_from_parsed(&la).is_none());
+
+        let legacy_unknown = diff_snapshots(
+            &lb.entries,
+            &la.entries,
+            "file",
+            &DiffOptions {
+                require_absent: vec!["state://app/never_seen".to_owned()],
+                observed_scope: observed_scope_from_parsed(&la),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!legacy_unknown.ok);
+        let reason = legacy_unknown.assertions[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unresolved target") && reason.contains("no scope metadata"),
+            "unexpected reason: {reason}"
+        );
+
+        let legacy_removed = diff_snapshots(
+            &lb.entries,
+            &la.entries,
+            "file",
+            &DiffOptions {
+                require_absent: vec!["state://app/settings".to_owned()],
+                observed_scope: observed_scope_from_parsed(&la),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            legacy_removed.ok,
+            "unexpected failures: {:?}",
+            legacy_removed.failures
+        );
+        assert!(legacy_removed.assertions[0].passed);
     }
 }

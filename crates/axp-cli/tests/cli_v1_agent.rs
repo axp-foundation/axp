@@ -1358,3 +1358,142 @@ async fn state_snapshot_preserves_uri_prefix_and_single_entry_scopes_and_cli_ass
     let _ = tx.send(());
     let _ = handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_diff_require_absent_enforces_snapshot_scope() {
+    let runtime = AxpRuntime::new();
+    runtime.state().set(
+        "state://app/settings",
+        "application/json",
+        serde_json::json!({ "theme": "dark", "note": null }),
+    );
+    runtime.state().set(
+        "state://app/other",
+        "application/json",
+        serde_json::json!({ "exists": true }),
+    );
+
+    let state = AppState::with_runtime(runtime)
+        .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
+        .expect("valid policy");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let ws = workspace.path().to_str().expect("utf8 ws");
+    let before_path = workspace.path().join("before.json");
+    let before_str = before_path.to_str().expect("utf8 before");
+
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "connect",
+            &base_url,
+            "--workspace",
+            ws,
+            "--sandbox-tier",
+            "dev-none",
+            "--json",
+        ],
+    );
+
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--uri",
+            "state://app/settings",
+            "-o",
+            before_str,
+            "--json",
+        ],
+    );
+
+    // Out-of-scope URI fails with exit code 1 and an unresolved reason.
+    let unresolved = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_str,
+            "--require-absent",
+            "state://app/other",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        unresolved.status.code(),
+        Some(1),
+        "expected exit 1\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&unresolved.stdout),
+        String::from_utf8_lossy(&unresolved.stderr),
+    );
+    let unresolved_json: serde_json::Value =
+        serde_json::from_slice(&unresolved.stdout).expect("valid diff json");
+    assert_eq!(unresolved_json["ok"], false);
+    assert_eq!(unresolved_json["assertions"][0]["passed"], false);
+    assert!(
+        unresolved_json["assertions"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unresolved")
+    );
+
+    // Missing field inside the observed URI succeeds with exit code 0.
+    let field_absent = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_str,
+            "--require-absent",
+            "state://app/settings#/missing",
+            "--json",
+        ],
+    );
+    assert_eq!(field_absent["ok"], true);
+    assert_eq!(field_absent["assertions"][0]["passed"], true);
+
+    // Offline comparison of two partial snapshots preserves scope and fails out-of-scope URI.
+    let offline_unresolved = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            before_str,
+            before_str,
+            "--require-absent",
+            "state://app/other",
+            "--json",
+        ],
+    );
+    assert_eq!(offline_unresolved.status.code(), Some(1));
+    let offline_json: serde_json::Value =
+        serde_json::from_slice(&offline_unresolved.stdout).expect("valid offline diff json");
+    assert_eq!(offline_json["ok"], false);
+    assert_eq!(offline_json["mode"], "file");
+    assert!(
+        offline_json["assertions"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unresolved")
+    );
+
+    let _ = tx.send(());
+    let _ = handle.await;
+}
