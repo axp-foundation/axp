@@ -7,6 +7,7 @@ mod client_error;
 mod client_job_cmd;
 mod client_session_cmd;
 mod client_state_cmd;
+mod client_state_diff;
 mod demo;
 mod env_cmd;
 mod mcp_config;
@@ -91,6 +92,10 @@ pub enum StateCommand {
     ReadBatch(client_state_cmd::StateReadBatchArgs),
     /// Watch host state changes over SSE.
     Watch(client_state_cmd::StateWatchArgs),
+    /// Capture host state entries into a portable JSON snapshot.
+    Snapshot(client_state_cmd::StateSnapshotArgs),
+    /// Diff two state snapshots or live state against a baseline snapshot.
+    Diff(client_state_cmd::StateDiffArgs),
 }
 
 /// Arguments for the `serve` subcommand.
@@ -480,6 +485,24 @@ pub fn run() -> std::process::ExitCode {
                     "state error",
                     json_errors,
                     client_state_cmd::state_watch(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            StateCommand::Snapshot(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_snapshot(args),
+                    |_| std::process::ExitCode::FAILURE,
+                )
+            }
+            StateCommand::Diff(args) => {
+                let json_errors = args.json;
+                run_current_thread_client(
+                    "state error",
+                    json_errors,
+                    client_state_cmd::state_diff(args),
                     |_| std::process::ExitCode::FAILURE,
                 )
             }

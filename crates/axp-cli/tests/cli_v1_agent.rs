@@ -641,3 +641,277 @@ async fn v1_run_metadata_redaction_job_lifecycle_and_artifacts() {
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_state_snapshot_and_diff_domain_vs_revision_only() {
+    let runtime_slot = Arc::new(std::sync::OnceLock::<AxpRuntime>::new());
+    let rt_fake = Arc::clone(&runtime_slot);
+    let rt_toggle = Arc::clone(&runtime_slot);
+
+    let seq = Arc::new(AtomicU64::new(1));
+    let seq_fake = Arc::clone(&seq);
+    let seq_toggle = Arc::clone(&seq);
+
+    let provider = InProcessProvider::builder("devices")
+        .capability(
+            "fake_bump",
+            "Bump revision and mutation_seq without changing domain fields",
+            "fake_bump(): object",
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            move |_params, _ctx| {
+                let rt_slot = Arc::clone(&rt_fake);
+                let seq = Arc::clone(&seq_fake);
+                Box::pin(async move {
+                    let rt = rt_slot.get().expect("runtime initialized");
+                    let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let current = rt
+                        .state()
+                        .read("state://app/devices/1")
+                        .expect("device 1 exists");
+                    let mut val = current.value;
+                    val["mutation_seq"] = serde_json::json!(next_seq);
+                    rt.state()
+                        .set("state://app/devices/1", "application/json", val);
+                    InProcessOutput::json(
+                        &serde_json::json!({ "bumped": true, "mutation_seq": next_seq }),
+                    )
+                })
+            },
+        )
+        .capability(
+            "toggle_device",
+            "Flip device 1 paused field without touching device 2",
+            "toggle_device(): object",
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            move |_params, _ctx| {
+                let rt_slot = Arc::clone(&rt_toggle);
+                let seq = Arc::clone(&seq_toggle);
+                Box::pin(async move {
+                    let rt = rt_slot.get().expect("runtime initialized");
+                    let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let current = rt
+                        .state()
+                        .read("state://app/devices/1")
+                        .expect("device 1 exists");
+                    let paused = current.value["paused"].as_bool().unwrap_or(false);
+                    let mut val = current.value;
+                    val["paused"] = serde_json::json!(!paused);
+                    val["mutation_seq"] = serde_json::json!(next_seq);
+                    rt.state()
+                        .set("state://app/devices/1", "application/json", val);
+                    InProcessOutput::json(&serde_json::json!({
+                        "paused": !paused,
+                        "mutation_seq": next_seq,
+                    }))
+                })
+            },
+        )
+        .build()
+        .expect("build provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider)).expect("register");
+    let runtime = AxpRuntime::with_registry(registry);
+    runtime.state().set(
+        "state://app/devices/1",
+        "application/json",
+        serde_json::json!({ "paused": false, "mutation_seq": 1 }),
+    );
+    runtime.state().set(
+        "state://app/devices/2",
+        "application/json",
+        serde_json::json!({ "paused": false, "mutation_seq": 1 }),
+    );
+    let _ = runtime_slot.set(runtime.clone());
+
+    let state = AppState::with_runtime(runtime)
+        .try_with_policy(
+            ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_allow_in_process_providers(true),
+        )
+        .expect("valid policy");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let ws = workspace.path().to_str().expect("utf8 ws");
+    let before_path = workspace.path().join("before.json");
+    let after_path = workspace.path().join("after.json");
+    let before_str = before_path.to_str().expect("utf8 before");
+    let after_str = after_path.to_str().expect("utf8 after");
+
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "connect",
+            &base_url,
+            "--workspace",
+            ws,
+            "--sandbox-tier",
+            "dev-none",
+            "--capability",
+            "tool:fake_bump",
+            "--capability",
+            "tool:toggle_device",
+            "--json",
+        ],
+    );
+
+    // 1. Capture baseline snapshot to file.
+    let snap_summary = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--prefix",
+            "state://app/devices/",
+            "-o",
+            before_str,
+            "--json",
+        ],
+    );
+    assert_eq!(snap_summary["output"], before_str);
+    assert_eq!(snap_summary["count"], 2);
+    assert_eq!(snap_summary["uris"].as_array().expect("uris").len(), 2);
+
+    // 2. Fake revision + mutation_seq bump must FAIL live diff with exit code 1 and JSON report.
+    let _ = run_json(state_dir.path(), &["run", "fake_bump", "--json"]);
+    let fake_out = axp_cmd(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_str,
+            "--prefix",
+            "state://app/devices/",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        fake_out.status.code(),
+        Some(1),
+        "expected revision-only diff to fail\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fake_out.stdout),
+        String::from_utf8_lossy(&fake_out.stderr),
+    );
+    assert!(
+        fake_out.stderr.is_empty(),
+        "expected empty stderr on JSON diff report, got: {}",
+        String::from_utf8_lossy(&fake_out.stderr)
+    );
+    let fake_report: serde_json::Value =
+        serde_json::from_slice(&fake_out.stdout).expect("valid diff json");
+    assert_eq!(fake_report["ok"], false);
+    assert_eq!(fake_report["revision_only"], true);
+    assert_eq!(fake_report["domain_diff_count"], 0);
+    assert_eq!(fake_report["metadata_only_diff_count"], 1);
+
+    // 3. Opting out via --allow-revision-only succeeds.
+    let allowed = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_str,
+            "--prefix",
+            "state://app/devices/",
+            "--allow-revision-only",
+            "--json",
+        ],
+    );
+    assert_eq!(allowed["ok"], true);
+    assert_eq!(allowed["revision_only"], true);
+
+    // 4. Real domain mutation passes --require-changed and neighbor --require-unchanged.
+    let _ = run_json(state_dir.path(), &["run", "toggle_device", "--json"]);
+    let pass_report = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_str,
+            "--prefix",
+            "state://app/devices/",
+            "--require-changed",
+            "state://app/devices/1#/paused",
+            "--require-unchanged",
+            "state://app/devices/2",
+            "--json",
+        ],
+    );
+    assert_eq!(pass_report["ok"], true);
+    assert_eq!(pass_report["domain_diff_count"], 1);
+    assert_eq!(pass_report["metadata_only_diff_count"], 1);
+    assert_eq!(pass_report["assertions"][0]["passed"], true);
+    assert_eq!(pass_report["assertions"][1]["passed"], true);
+
+    // 5. Capture after snapshot and verify offline comparison + idempotent check.
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "snapshot",
+            "--prefix",
+            "state://app/devices/",
+            "-o",
+            after_str,
+            "--json",
+        ],
+    );
+    let offline = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            before_str,
+            after_str,
+            "--require-changed",
+            "state://app/devices/1#/paused",
+            "--require-unchanged",
+            "state://app/devices/2",
+            "--json",
+        ],
+    );
+    assert_eq!(offline["ok"], true);
+    assert_eq!(offline["mode"], "file");
+
+    let idem = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            after_str,
+            after_str,
+            "--expect-idempotent",
+            "--json",
+        ],
+    );
+    assert_eq!(idem["ok"], true);
+
+    let _ = tx.send(());
+    let _ = handle.await;
+}

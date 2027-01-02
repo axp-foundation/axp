@@ -1,4 +1,4 @@
-//! Client subcommands under `axp state` (`list`, `read`, `read-batch`, `watch`).
+//! Client subcommands under `axp state` (`list`, `read`, `read-batch`, `watch`, `snapshot`, `diff`).
 
 use axp_proto::{SessionId, StateListRequest, StateReadRequest, StateSubscribeRequest};
 
@@ -8,6 +8,8 @@ use crate::client_cmd::{
 };
 use crate::client_error::{SessionExpiredError, resolve_timeout, with_timeout};
 use crate::client_job_cmd::emit_jsonl;
+
+pub use crate::client_state_diff::{StateDiffArgs, StateSnapshotArgs, state_diff, state_snapshot};
 
 /// Arguments for `axp state list`.
 #[derive(Debug, clap::Args)]

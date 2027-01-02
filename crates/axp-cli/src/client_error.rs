@@ -144,6 +144,23 @@ impl std::fmt::Display for JobAwaitingApproval {
 
 impl std::error::Error for JobAwaitingApproval {}
 
+/// A `axp state diff` run whose assertions failed after emitting its report.
+#[derive(Debug, Clone)]
+pub struct StateDiffFailed {
+    /// Summary of failed diff checks.
+    pub summary: String,
+    /// When `true`, the full report was already emitted to stdout and stderr stays quiet.
+    pub silent: bool,
+}
+
+impl std::fmt::Display for StateDiffFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for StateDiffFailed {}
+
 /// Returns `true` when `err` is a [`CliUsageError`].
 pub fn is_cli_usage_error(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<CliUsageError>().is_some()
@@ -153,6 +170,9 @@ pub fn is_cli_usage_error(err: &(dyn std::error::Error + 'static)) -> bool {
 pub fn is_silent_exit_error(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<JobAwaitingApproval>()
         .is_some_and(|e| e.silent)
+        || err
+            .downcast_ref::<StateDiffFailed>()
+            .is_some_and(|e| e.silent)
 }
 
 /// Process exit code for an `axp run`, `axp respond`, or `axp job attach` error:
@@ -442,6 +462,17 @@ pub fn structured_cli_error(err: &(dyn std::error::Error + 'static)) -> Structur
                 "approval_id": awaiting.approval_id,
                 "summary": awaiting.summary,
             })),
+        };
+    }
+    if let Some(diff_failed) = err.downcast_ref::<StateDiffFailed>() {
+        return StructuredCliError {
+            code: None,
+            kind: "state_diff_failed".to_owned(),
+            retryable: false,
+            message: diff_failed.summary.clone(),
+            retry_after_ms: None,
+            field_path: None,
+            details: None,
         };
     }
     StructuredCliError {
