@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use axp_proto::{SessionId, StateEntry, StateListRequest, StateReadRequest};
@@ -15,13 +14,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client_cmd::{
-    ClientOpts, ProfileArg, SavedProfile, client_from_profile, is_unauthorized, load_profile,
-    resolve_profile_name, try_reopen_local_profile,
+    ClientOpts, ProfileArg, SavedProfile, atomic_write_user_file, client_from_profile,
+    is_unauthorized, load_profile, resolve_profile_name, try_reopen_local_profile,
 };
-use crate::client_error::{CliUsageError, SessionExpiredError, StateDiffFailed, with_timeout};
+use crate::client_error::{
+    CliUsageError, SessionExpiredError, StateDiffFailed, TimeoutError, resolve_timeout,
+};
 
 /// Maximum number of URIs sent per `state.read_batch` RPC request.
-pub const STATE_BATCH_CHUNK_SIZE: usize = 64;
+pub const STATE_BATCH_CHUNK_SIZE: usize = 50;
+
+/// Maximum JSON nesting depth inspected by `state diff` before returning a usage error.
+pub const MAX_DIFF_DEPTH: usize = 128;
 
 /// Schema version written by `axp state snapshot`.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -274,12 +278,17 @@ pub fn is_metadata_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "revision" | "state_revision" | "mutation_seq"
+        "revision"
+            | "state_revision"
+            | "mutation_seq"
+            | "mutation_count"
+            | "write_count"
+            | "event_count"
+            | "version_seq"
     ) || lower.starts_with("updated_at")
         || lower.starts_with("modified_at")
         || lower.starts_with("timestamp")
         || lower.ends_with("_seq")
-        || lower.ends_with("_count")
 }
 
 fn classify_key(key: Option<&str>) -> DiffClassification {
@@ -295,10 +304,16 @@ fn diff_values(
     after: &Value,
     pointer: &str,
     leaf_key: Option<&str>,
+    depth: usize,
     out: &mut Vec<ValueDiff>,
-) {
+) -> Result<(), CliUsageError> {
+    if depth > MAX_DIFF_DEPTH {
+        return Err(CliUsageError(format!(
+            "state diff exceeded maximum nesting depth of {MAX_DIFF_DEPTH} at `{pointer}`"
+        )));
+    }
     if before == after {
-        return;
+        return Ok(());
     }
     match (before, after) {
         (Value::Object(b_map), Value::Object(a_map)) => {
@@ -312,7 +327,9 @@ fn diff_values(
             for key in keys {
                 let child_ptr = join_pointer(pointer, key);
                 match (b_map.get(key), a_map.get(key)) {
-                    (Some(bv), Some(av)) => diff_values(bv, av, &child_ptr, Some(key), out),
+                    (Some(bv), Some(av)) => {
+                        diff_values(bv, av, &child_ptr, Some(key), depth + 1, out)?;
+                    }
                     (None, Some(av)) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Added,
@@ -337,18 +354,20 @@ fn diff_values(
                 let idx_str = idx.to_string();
                 let child_ptr = join_pointer(pointer, &idx_str);
                 match (b_arr.get(idx), a_arr.get(idx)) {
-                    (Some(bv), Some(av)) => diff_values(bv, av, &child_ptr, leaf_key, out),
+                    (Some(bv), Some(av)) => {
+                        diff_values(bv, av, &child_ptr, None, depth + 1, out)?;
+                    }
                     (None, Some(av)) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Added,
-                        classification: classify_key(leaf_key),
+                        classification: classify_key(None),
                         before: None,
                         after: Some(av.clone()),
                     }),
                     (Some(bv), None) => out.push(ValueDiff {
                         pointer: child_ptr,
                         kind: DiffKind::Removed,
-                        classification: classify_key(leaf_key),
+                        classification: classify_key(None),
                         before: Some(bv.clone()),
                         after: None,
                     }),
@@ -364,6 +383,7 @@ fn diff_values(
             after: Some(after.clone()),
         }),
     }
+    Ok(())
 }
 
 /// Parse snapshot JSON into a URI-keyed map.
@@ -483,7 +503,7 @@ fn target_domain_diff_count(
     before: &BTreeMap<String, SnapshotEntry>,
     after: &BTreeMap<String, SnapshotEntry>,
     target: &TargetRef,
-) -> usize {
+) -> Result<usize, CliUsageError> {
     let b_val = before
         .get(&target.uri)
         .and_then(|e| resolve_pointer(&e.value, &target.pointer));
@@ -491,10 +511,10 @@ fn target_domain_diff_count(
         .get(&target.uri)
         .and_then(|e| resolve_pointer(&e.value, &target.pointer));
     let leaf_key = last_pointer_key(&target.pointer);
-    match (b_val, a_val) {
+    Ok(match (b_val, a_val) {
         (Some(bv), Some(av)) => {
             let mut diffs = Vec::new();
-            diff_values(bv, av, &target.pointer, leaf_key.as_deref(), &mut diffs);
+            diff_values(bv, av, &target.pointer, leaf_key.as_deref(), 0, &mut diffs)?;
             diffs
                 .iter()
                 .filter(|d| d.classification == DiffClassification::Domain)
@@ -505,7 +525,7 @@ fn target_domain_diff_count(
             DiffClassification::MetadataOnly => 0,
         },
         (None, None) => 0,
-    }
+    })
 }
 
 fn target_value_changed(
@@ -586,7 +606,7 @@ pub fn diff_snapshots(
                     revision_changed_uris.push(uri.clone());
                 }
                 let mut diffs = Vec::new();
-                diff_values(&b.value, &a.value, "", None, &mut diffs);
+                diff_values(&b.value, &a.value, "", None, 0, &mut diffs)?;
                 let mut entry_domain = 0usize;
                 let mut entry_meta = 0usize;
                 for d in &diffs {
@@ -639,7 +659,7 @@ pub fn diff_snapshots(
 
     for raw_target in &opts.require_changed {
         let target = resolve_target(raw_target, &all_uris)?;
-        let count = target_domain_diff_count(before, after, &target);
+        let count = target_domain_diff_count(before, after, &target)?;
         if count > 0 {
             assertions.push(AssertionResult {
                 kind: "require_changed".to_owned(),
@@ -766,30 +786,47 @@ fn status_label(status: EntryDiffStatus) -> &'static str {
     }
 }
 
-fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to write through symlink {}", target.display()),
-            ));
+#[derive(Debug, Clone, Copy)]
+struct RpcDeadline {
+    at: Option<tokio::time::Instant>,
+    secs: u64,
+}
+
+impl RpcDeadline {
+    fn from_opts(opts: &ClientOpts) -> Result<Self, CliUsageError> {
+        let dur = resolve_timeout(opts.timeout_secs)?;
+        Ok(Self {
+            at: dur.map(|d| tokio::time::Instant::now() + d),
+            secs: dur.map_or(0, |d| d.as_secs()),
+        })
+    }
+
+    async fn run<T, E, F>(
+        self,
+        operation: &'static str,
+        fut: F,
+    ) -> Result<T, Box<dyn std::error::Error>>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+        E: Into<Box<dyn std::error::Error>>,
+    {
+        let Some(at) = self.at else {
+            return fut.await.map_err(Into::into);
+        };
+        if tokio::time::Instant::now() >= at {
+            return Err(Box::new(TimeoutError {
+                secs: self.secs,
+                operation,
+            }));
         }
-        if meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("output path {} is a directory", target.display()),
-            ));
+        match tokio::time::timeout_at(at, fut).await {
+            Ok(res) => res.map_err(Into::into),
+            Err(_) => Err(Box::new(TimeoutError {
+                secs: self.secs,
+                operation,
+            })),
         }
     }
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(target).map_err(|e| e.error)?;
-    Ok(())
 }
 
 async fn try_recover_unauthorized(
@@ -797,12 +834,12 @@ async fn try_recover_unauthorized(
     profile: &mut SavedProfile,
     client: &mut axp_client::Client,
     profile_name: Option<&str>,
-    strict_session: bool,
+    allow_reopen: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
         && is_unauthorized(client_err)
     {
-        if !strict_session
+        if allow_reopen
             && let Some((new_client, new_profile)) =
                 try_reopen_local_profile(profile, profile_name).await?
         {
@@ -821,180 +858,199 @@ async fn try_recover_unauthorized(
     Err(err)
 }
 
-async fn list_uris(
-    profile: &mut SavedProfile,
-    client: &mut axp_client::Client,
-    profile_name: Option<&str>,
-    opts: &ClientOpts,
-    prefix: Option<&str>,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let make_req = |p: &SavedProfile| {
-        let mut req = StateListRequest::new(SessionId(p.session_id.clone()), p.cap_token.clone());
-        if let Some(pfx) = prefix {
-            req = req.with_prefix(pfx.to_owned());
-        }
-        req
-    };
-    let resp = match with_timeout(
-        opts.timeout_secs,
-        "state.list",
-        client.list_state(&make_req(profile)),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            try_recover_unauthorized(err, profile, client, profile_name, opts.strict_session)
-                .await?;
-            with_timeout(
-                opts.timeout_secs,
-                "state.list",
-                client.list_state(&make_req(profile)),
-            )
-            .await?
-        }
-    };
-    Ok(resp.entries.into_iter().map(|e| e.uri).collect())
+struct StateRpcSession<'a> {
+    profile: SavedProfile,
+    client: axp_client::Client,
+    profile_name: Option<&'a str>,
+    opts: &'a ClientOpts,
+    deadline: RpcDeadline,
+    session_established: bool,
 }
 
-async fn read_uris_batched(
-    profile: &mut SavedProfile,
-    client: &mut axp_client::Client,
-    profile_name: Option<&str>,
-    opts: &ClientOpts,
-    uris: &[String],
-) -> Result<BTreeMap<String, SnapshotEntry>, Box<dyn std::error::Error>> {
-    let mut entries = BTreeMap::new();
-    for chunk in uris.chunks(STATE_BATCH_CHUNK_SIZE) {
-        let resp = match with_timeout(
-            opts.timeout_secs,
-            "state.read_batch",
-            client.read_state_batch(
-                &SessionId(profile.session_id.clone()),
-                &profile.cap_token,
-                chunk.to_vec(),
-            ),
+impl<'a> StateRpcSession<'a> {
+    fn open(
+        profile_name: Option<&'a str>,
+        opts: &'a ClientOpts,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let profile = load_profile(profile_name)?;
+        let client = client_from_profile(&profile)?;
+        let deadline = RpcDeadline::from_opts(opts)?;
+        Ok(Self {
+            profile,
+            client,
+            profile_name,
+            opts,
+            deadline,
+            session_established: false,
+        })
+    }
+
+    async fn recover_unauthorized(
+        &mut self,
+        err: Box<dyn std::error::Error>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let allow_reopen = !self.opts.strict_session && !self.session_established;
+        try_recover_unauthorized(
+            err,
+            &mut self.profile,
+            &mut self.client,
+            self.profile_name,
+            allow_reopen,
         )
         .await
+    }
+
+    async fn list_uris(
+        &mut self,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let make_req = |p: &SavedProfile| {
+            let mut req =
+                StateListRequest::new(SessionId(p.session_id.clone()), p.cap_token.clone());
+            if let Some(pfx) = prefix {
+                req = req.with_prefix(pfx.to_owned());
+            }
+            req
+        };
+        let resp = match self
+            .deadline
+            .run(
+                "state.list",
+                self.client.list_state(&make_req(&self.profile)),
+            )
+            .await
         {
             Ok(r) => r,
             Err(err) => {
-                try_recover_unauthorized(err, profile, client, profile_name, opts.strict_session)
-                    .await?;
-                with_timeout(
-                    opts.timeout_secs,
+                self.recover_unauthorized(err).await?;
+                self.deadline
+                    .run(
+                        "state.list",
+                        self.client.list_state(&make_req(&self.profile)),
+                    )
+                    .await?
+            }
+        };
+        self.session_established = true;
+        Ok(resp.entries.into_iter().map(|e| e.uri).collect())
+    }
+
+    async fn read_uris_batched(
+        &mut self,
+        uris: &[String],
+    ) -> Result<BTreeMap<String, SnapshotEntry>, Box<dyn std::error::Error>> {
+        let mut entries = BTreeMap::new();
+        for chunk in uris.chunks(STATE_BATCH_CHUNK_SIZE) {
+            let resp = match self
+                .deadline
+                .run(
                     "state.read_batch",
-                    client.read_state_batch(
-                        &SessionId(profile.session_id.clone()),
-                        &profile.cap_token,
+                    self.client.read_state_batch(
+                        &SessionId(self.profile.session_id.clone()),
+                        &self.profile.cap_token,
                         chunk.to_vec(),
                     ),
                 )
-                .await?
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    self.recover_unauthorized(err).await?;
+                    self.deadline
+                        .run(
+                            "state.read_batch",
+                            self.client.read_state_batch(
+                                &SessionId(self.profile.session_id.clone()),
+                                &self.profile.cap_token,
+                                chunk.to_vec(),
+                            ),
+                        )
+                        .await?
+                }
+            };
+            self.session_established = true;
+            for (uri, entry) in resp.entries {
+                entries.insert(uri, SnapshotEntry::from(entry));
             }
-        };
-        for (uri, entry) in resp.entries {
-            entries.insert(uri, SnapshotEntry::from(entry));
         }
+        Ok(entries)
     }
-    Ok(entries)
-}
 
-async fn read_remaining_ignore_not_found(
-    profile: &mut SavedProfile,
-    client: &mut axp_client::Client,
-    profile_name: Option<&str>,
-    opts: &ClientOpts,
-    uris: &[String],
-    out: &mut BTreeMap<String, SnapshotEntry>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for uri in uris {
-        let make_req = |p: &SavedProfile| {
-            StateReadRequest::new(
-                SessionId(p.session_id.clone()),
-                p.cap_token.clone(),
-                uri.clone(),
-            )
-        };
-        let res = match with_timeout(
-            opts.timeout_secs,
-            "state.read",
-            client.read_state(&make_req(profile)),
-        )
-        .await
-        {
-            Ok(entry) => Ok(entry),
-            Err(err) => {
-                if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
-                    && is_unauthorized(client_err)
-                {
-                    try_recover_unauthorized(
-                        err,
-                        profile,
-                        client,
-                        profile_name,
-                        opts.strict_session,
-                    )
-                    .await?;
-                    with_timeout(
-                        opts.timeout_secs,
-                        "state.read",
-                        client.read_state(&make_req(profile)),
-                    )
-                    .await
-                } else {
-                    Err(err)
+    async fn read_remaining_ignore_not_found(
+        &mut self,
+        uris: &[String],
+        out: &mut BTreeMap<String, SnapshotEntry>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for uri in uris {
+            let make_req = |p: &SavedProfile| {
+                StateReadRequest::new(
+                    SessionId(p.session_id.clone()),
+                    p.cap_token.clone(),
+                    uri.clone(),
+                )
+            };
+            let res = match self
+                .deadline
+                .run(
+                    "state.read",
+                    self.client.read_state(&make_req(&self.profile)),
+                )
+                .await
+            {
+                Ok(entry) => Ok(entry),
+                Err(err) => {
+                    if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
+                        && is_unauthorized(client_err)
+                    {
+                        self.recover_unauthorized(err).await?;
+                        self.deadline
+                            .run(
+                                "state.read",
+                                self.client.read_state(&make_req(&self.profile)),
+                            )
+                            .await
+                    } else {
+                        Err(err)
+                    }
                 }
-            }
-        };
-        match res {
-            Ok(entry) => {
-                out.insert(uri.clone(), SnapshotEntry::from(entry));
-            }
-            Err(err) => {
-                if let Some(axp_client::Error::Rpc { code, .. }) =
-                    err.downcast_ref::<axp_client::Error>()
-                    && *code == axp_transport::NOT_FOUND
-                {
-                    continue;
+            };
+            match res {
+                Ok(entry) => {
+                    self.session_established = true;
+                    out.insert(uri.clone(), SnapshotEntry::from(entry));
                 }
-                return Err(err);
+                Err(err) => {
+                    if let Some(axp_client::Error::Rpc { code, .. }) =
+                        err.downcast_ref::<axp_client::Error>()
+                        && *code == axp_transport::NOT_FOUND
+                    {
+                        self.session_established = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Execute `axp state snapshot`.
 pub async fn state_snapshot(args: StateSnapshotArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
-    let mut profile = load_profile(profile_name.as_deref())?;
-    let mut client = client_from_profile(&profile)?;
+    let mut rpc = StateRpcSession::open(profile_name.as_deref(), &args.client_opts)?;
 
     let uri_set: BTreeSet<String> = if args.uris.is_empty() {
-        list_uris(
-            &mut profile,
-            &mut client,
-            profile_name.as_deref(),
-            &args.client_opts,
-            args.prefix.as_deref(),
-        )
-        .await?
-        .into_iter()
-        .collect()
+        rpc.list_uris(args.prefix.as_deref())
+            .await?
+            .into_iter()
+            .collect()
     } else {
         args.uris.iter().cloned().collect()
     };
     let uri_list: Vec<String> = uri_set.into_iter().collect();
 
-    let entries = read_uris_batched(
-        &mut profile,
-        &mut client,
-        profile_name.as_deref(),
-        &args.client_opts,
-        &uri_list,
-    )
-    .await?;
+    let entries = rpc.read_uris_batched(&uri_list).await?;
 
     let snapshot = StateSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -1004,7 +1060,7 @@ pub async fn state_snapshot(args: StateSnapshotArgs) -> Result<(), Box<dyn std::
     if let Some(out_path) = &args.output {
         let mut bytes = serde_json::to_vec_pretty(&snapshot)?;
         bytes.push(b'\n');
-        atomic_write_file(out_path, &bytes)?;
+        atomic_write_user_file(out_path, &bytes)?;
         if args.json {
             let uris: Vec<&String> = snapshot.entries.keys().collect();
             let summary = serde_json::json!({
@@ -1035,47 +1091,42 @@ pub async fn state_snapshot(args: StateSnapshotArgs) -> Result<(), Box<dyn std::
 pub async fn state_diff(args: StateDiffArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (before, after, mode) = match (&args.against, &args.before, &args.after) {
         (Some(before_path), None, None) => {
-            let before = read_snapshot_file(before_path)?;
+            let raw_before = read_snapshot_file(before_path)?;
+            let before: BTreeMap<String, SnapshotEntry> =
+                if let Some(prefix) = args.prefix.as_deref() {
+                    raw_before
+                        .into_iter()
+                        .filter(|(uri, _)| uri.starts_with(prefix))
+                        .collect()
+                } else {
+                    raw_before
+                };
             let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
-            let mut profile = load_profile(profile_name.as_deref())?;
-            let mut client = client_from_profile(&profile)?;
+            let mut rpc = StateRpcSession::open(profile_name.as_deref(), &args.client_opts)?;
 
-            let listed: BTreeSet<String> = list_uris(
-                &mut profile,
-                &mut client,
-                profile_name.as_deref(),
-                &args.client_opts,
-                args.prefix.as_deref(),
-            )
-            .await?
-            .into_iter()
-            .collect();
+            let listed: BTreeSet<String> = rpc
+                .list_uris(args.prefix.as_deref())
+                .await?
+                .into_iter()
+                .collect();
             let listed_vec: Vec<String> = listed.iter().cloned().collect();
-            let mut after = read_uris_batched(
-                &mut profile,
-                &mut client,
-                profile_name.as_deref(),
-                &args.client_opts,
-                &listed_vec,
-            )
-            .await?;
+            let mut after = rpc.read_uris_batched(&listed_vec).await?;
 
-            // Read any baseline URI that was not returned by `state.list` (for example entries
-            // outside `--prefix` or non-listed virtual URIs), treating `NOT_FOUND` as removed.
+            // Read any in-scope baseline URI not returned by `state.list` (for example non-listed
+            // virtual URIs), treating `NOT_FOUND` as removed.
             let missing_from_list: Vec<String> = before
                 .keys()
-                .filter(|uri| !after.contains_key(*uri))
+                .filter(|uri| {
+                    !after.contains_key(*uri)
+                        && args
+                            .prefix
+                            .as_deref()
+                            .is_none_or(|prefix| uri.starts_with(prefix))
+                })
                 .cloned()
                 .collect();
-            read_remaining_ignore_not_found(
-                &mut profile,
-                &mut client,
-                profile_name.as_deref(),
-                &args.client_opts,
-                &missing_from_list,
-                &mut after,
-            )
-            .await?;
+            rpc.read_remaining_ignore_not_found(&missing_from_list, &mut after)
+                .await?;
 
             (before, after, "live")
         }
@@ -1437,6 +1488,11 @@ mod tests {
             "REVISION",
             "state_revision",
             "mutation_seq",
+            "mutation_count",
+            "write_count",
+            "event_count",
+            "version_seq",
+            "audit_seq",
             "updated_at",
             "updated_at_ms",
             "modified_at",
@@ -1444,13 +1500,102 @@ mod tests {
             "timestamp",
             "timestamp_ns",
             "write_seq",
-            "retry_count",
         ] {
             assert!(is_metadata_key(key), "expected metadata key: {key}");
         }
-        for key in ["name", "paused", "count_limit", "sequence_id", "status"] {
+        for key in [
+            "name",
+            "paused",
+            "count_limit",
+            "sequence_id",
+            "status",
+            "item_count",
+            "badge_count",
+            "unread_count",
+            "error_count",
+            "retry_count",
+        ] {
             assert!(!is_metadata_key(key), "expected domain key: {key}");
         }
+    }
+
+    #[test]
+    fn domain_count_fields_are_domain_while_explicit_metadata_and_seq_are_metadata_only() {
+        let before = snap(vec![(
+            "state://app/inbox",
+            1,
+            json!({ "badge_count": 1, "item_count": 3 }),
+        )]);
+        let after = snap(vec![(
+            "state://app/inbox",
+            1,
+            json!({ "badge_count": 2, "item_count": 4 }),
+        )]);
+        let normal = diff_snapshots(&before, &after, "file", &DiffOptions::default()).unwrap();
+        assert!(normal.ok);
+        assert_eq!(normal.domain_diff_count, 2);
+        assert_eq!(normal.metadata_only_diff_count, 0);
+
+        let idem = diff_snapshots(
+            &before,
+            &after,
+            "file",
+            &DiffOptions {
+                expect_idempotent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!idem.ok);
+        assert_eq!(idem.domain_diff_count, 2);
+
+        let meta_before = snap(vec![(
+            "state://app/inbox",
+            1,
+            json!({ "mutation_count": 1, "audit_seq": 10 }),
+        )]);
+        let meta_after = snap(vec![(
+            "state://app/inbox",
+            1,
+            json!({ "mutation_count": 2, "audit_seq": 11 }),
+        )]);
+        let meta =
+            diff_snapshots(&meta_before, &meta_after, "file", &DiffOptions::default()).unwrap();
+        assert!(!meta.ok);
+        assert!(meta.revision_only);
+        assert_eq!(meta.domain_diff_count, 0);
+        assert_eq!(meta.metadata_only_diff_count, 2);
+    }
+
+    #[test]
+    fn array_elements_do_not_inherit_parent_metadata_key() {
+        let before = snap(vec![("state://app/log", 1, json!({ "audit_seq": [1, 2] }))]);
+        let after = snap(vec![(
+            "state://app/log",
+            1,
+            json!({ "audit_seq": [1, 3, 4] }),
+        )]);
+        let report = diff_snapshots(&before, &after, "file", &DiffOptions::default()).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.domain_diff_count, 2);
+        assert_eq!(report.metadata_only_diff_count, 0);
+    }
+
+    #[test]
+    fn diff_values_rejects_excessive_nesting_depth() {
+        let mut a = json!(1);
+        let mut b = json!(2);
+        for _ in 0..140 {
+            a = json!({ "n": a });
+            b = json!({ "n": b });
+        }
+        let before = snap(vec![("state://app/deep", 1, a)]);
+        let after = snap(vec![("state://app/deep", 2, b)]);
+        let err = diff_snapshots(&before, &after, "file", &DiffOptions::default()).unwrap_err();
+        assert!(
+            err.0.contains("maximum nesting depth"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1462,8 +1607,8 @@ mod tests {
         {
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            let err = atomic_write_file(&link, b"{\"x\":1}").unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = atomic_write_user_file(&link, b"{\"x\":1}").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
 }

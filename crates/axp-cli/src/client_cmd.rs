@@ -592,6 +592,35 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically write a user-specified output file without altering parent directory permissions.
+///
+/// Refuses symlinks and directories at `target`.
+pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlink {}", target.display()),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("output path {} is a directory", target.display()),
+            ));
+        }
+    }
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(target)
         && meta.file_type().is_symlink()
@@ -1575,47 +1604,71 @@ fn write_artifact_output_file(
             .into());
         }
     }
-    atomic_write_private(out_path, bytes)?;
+    atomic_write_user_file(out_path, bytes)?;
     Ok(())
+}
+
+async fn send_artifact_put(
+    client: &Client,
+    profile: &SavedProfile,
+    media_type: &str,
+    filename: Option<&str>,
+    data: Vec<u8>,
+) -> Result<axp_proto::ArtifactMeta, axp_client::Error> {
+    let session_id = SessionId(profile.session_id.clone());
+    match filename {
+        Some(name) => {
+            client
+                .put_artifact_with_filename(
+                    &session_id,
+                    &profile.cap_token,
+                    media_type,
+                    Some(name),
+                    data,
+                )
+                .await
+        }
+        None => {
+            client
+                .put_artifact(&session_id, &profile.cap_token, media_type, data)
+                .await
+        }
+    }
+}
+
+fn read_regular_artifact_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let meta = fs::metadata(path).map_err(|e| {
+        CliUsageError(format!(
+            "cannot inspect artifact input `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(Box::new(CliUsageError(format!(
+            "artifact input `{}` is not a regular file",
+            path.display()
+        ))));
+    }
+    Ok(fs::read(path)?)
 }
 
 /// Execute `axp artifact put`.
 pub async fn artifact_put(args: ArtifactPutArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
-    let data = fs::read(&args.path)?;
+    let data = read_regular_artifact_file(&args.path)?;
     let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
-
-    let do_put = |c: Client, p: &SavedProfile| {
-        let data = data.clone();
-        let media_type = args.media_type.clone();
-        let filename = args.filename.clone();
-        let session_id = SessionId(p.session_id.clone());
-        let cap_token = p.cap_token.clone();
-        async move {
-            match filename.as_deref() {
-                Some(name) => {
-                    c.put_artifact_with_filename(
-                        &session_id,
-                        &cap_token,
-                        &media_type,
-                        Some(name),
-                        data,
-                    )
-                    .await
-                }
-                None => {
-                    c.put_artifact(&session_id, &cap_token, &media_type, data)
-                        .await
-                }
-            }
-        }
-    };
 
     let meta = match with_timeout(
         args.client_opts.timeout_secs,
         "artifact.put",
-        do_put(client.clone(), &profile),
+        send_artifact_put(
+            &client,
+            &profile,
+            &args.media_type,
+            args.filename.as_deref(),
+            data,
+        ),
     )
     .await
     {
@@ -1630,10 +1683,17 @@ pub async fn artifact_put(args: ArtifactPutArgs) -> Result<(), Box<dyn std::erro
                 {
                     client = new_client;
                     profile = new_profile;
+                    let retry_data = read_regular_artifact_file(&args.path)?;
                     with_timeout(
                         args.client_opts.timeout_secs,
                         "artifact.put",
-                        do_put(client.clone(), &profile),
+                        send_artifact_put(
+                            &client,
+                            &profile,
+                            &args.media_type,
+                            args.filename.as_deref(),
+                            retry_data,
+                        ),
                     )
                     .await?
                 } else {
@@ -1659,20 +1719,33 @@ pub async fn artifact_put(args: ArtifactPutArgs) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+async fn close_profile_session_best_effort(profile: &SavedProfile) {
+    const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Ok(builder) = Client::builder(&profile.url)
+        && let Ok(client) = builder.timeout(CLOSE_TIMEOUT).build()
+    {
+        if let Some(ver) = &profile.protocol_version {
+            client.register_session_version(&SessionId(profile.session_id.clone()), ver);
+        }
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            client.close_session(&SessionCloseRequest::new(
+                SessionId(profile.session_id.clone()),
+                profile.cap_token.clone(),
+            )),
+        )
+        .await;
+    }
+}
+
 /// Execute `axp disconnect`.
 pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
     let path = profile_path(profile_name.as_deref())?;
     if let Ok(raw) = fs::read(&path)
         && let Ok(profile) = serde_json::from_slice::<SavedProfile>(&raw)
-        && let Ok(client) = client_from_profile(&profile)
     {
-        let _ = client
-            .close_session(&SessionCloseRequest::new(
-                SessionId(profile.session_id),
-                profile.cap_token,
-            ))
-            .await;
+        close_profile_session_best_effort(&profile).await;
     }
     match fs::remove_file(&path) {
         Ok(()) => {}
@@ -2209,5 +2282,87 @@ mod tests {
             .command,
             Some(Command::Artifact { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_artifact_output_file_preserves_parent_dir_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("public_out");
+        fs::create_dir(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_file = target_dir.join("artifact.bin");
+        write_artifact_output_file(&out_file, false, b"hello").unwrap();
+
+        let mode = fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "parent directory mode must remain 0o755");
+        assert_eq!(fs::read(&out_file).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn atomic_write_user_file_refuses_symlink_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        let dir_err = atomic_write_user_file(&sub, b"x").unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.bin");
+            fs::write(&target, b"orig").unwrap();
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let sym_err = atomic_write_user_file(&link, b"new").unwrap_err();
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&target).unwrap(), b"orig");
+        }
+    }
+
+    #[test]
+    fn read_regular_artifact_file_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_regular_artifact_file(dir.path()).unwrap_err();
+        assert!(
+            is_cli_usage_error(err.as_ref()),
+            "expected CliUsageError, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_times_out_cleanly_on_hung_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            // Accept connection and hold it open without responding.
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+
+        let saved = SavedProfile {
+            url: format!("http://{addr}"),
+            session_id: "s_hung".to_owned(),
+            cap_token: "cap_test".to_owned(),
+            protocol_version: Some("1.0.0".to_owned()),
+            local_app: None,
+            workspace: None,
+            sandbox_tier: None,
+            capabilities: None,
+            granted_tier: Some(EnforcementTier::DevNone),
+            host_id: None,
+            resources: None,
+            profiles: None,
+            grants: None,
+            lifecycle: None,
+        };
+
+        let start = std::time::Instant::now();
+        close_profile_session_best_effort(&saved).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        accept_task.abort();
     }
 }

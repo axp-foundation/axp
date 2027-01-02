@@ -317,6 +317,7 @@ pub async fn state_watch(args: StateWatchArgs) -> Result<(), Box<dyn std::error:
                 && is_unauthorized(client_err)
             {
                 if !args.client_opts.strict_session
+                    && args.from_seq.is_none_or(|seq| seq == 0)
                     && let Some((new_client, new_profile)) =
                         try_reopen_local_profile(&profile, profile_name.as_deref()).await?
                 {

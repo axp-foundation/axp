@@ -261,25 +261,24 @@ pub async fn session_info(args: SessionInfoArgs) -> Result<(), Box<dyn std::erro
 /// Execute `axp session audit`.
 pub async fn session_audit(args: SessionAuditArgs) -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
-    let mut profile = load_profile(profile_name.as_deref())?;
-    let mut client = client_from_profile(&profile)?;
+    let profile = load_profile(profile_name.as_deref())?;
+    let client = client_from_profile(&profile)?;
 
-    let make_req = |p: &SavedProfile| {
-        let mut req =
-            SessionAuditRequest::new(SessionId(p.session_id.clone()), p.cap_token.clone());
-        if let Some(after_seq) = args.after_seq {
-            req = req.with_after_seq(after_seq);
-        }
-        if let Some(limit) = args.limit {
-            req = req.with_limit(limit);
-        }
-        req
-    };
+    let mut req = SessionAuditRequest::new(
+        SessionId(profile.session_id.clone()),
+        profile.cap_token.clone(),
+    );
+    if let Some(after_seq) = args.after_seq {
+        req = req.with_after_seq(after_seq);
+    }
+    if let Some(limit) = args.limit {
+        req = req.with_limit(limit);
+    }
 
     let resp = match with_timeout(
         args.client_opts.timeout_secs,
         "session.audit",
-        client.session_audit(&make_req(&profile)),
+        client.session_audit(&req),
     )
     .await
     {
@@ -288,30 +287,15 @@ pub async fn session_audit(args: SessionAuditArgs) -> Result<(), Box<dyn std::er
             if let Some(client_err) = err.downcast_ref::<axp_client::Error>()
                 && is_unauthorized(client_err)
             {
-                if !args.client_opts.strict_session
-                    && let Some((new_client, new_profile)) =
-                        try_reopen_local_profile(&profile, profile_name.as_deref()).await?
-                {
-                    client = new_client;
-                    profile = new_profile;
-                    with_timeout(
-                        args.client_opts.timeout_secs,
-                        "session.audit",
-                        client.session_audit(&make_req(&profile)),
-                    )
-                    .await?
-                } else {
-                    let client_err = *err
-                        .downcast::<axp_client::Error>()
-                        .expect("downcast checked above");
-                    return Err(Box::new(SessionExpiredError::from_client_error(
-                        client_err,
-                        "session expired or unauthorized",
-                    )));
-                }
-            } else {
-                return Err(err);
+                let client_err = *err
+                    .downcast::<axp_client::Error>()
+                    .expect("downcast checked above");
+                return Err(Box::new(SessionExpiredError::from_client_error(
+                    client_err,
+                    "session expired or unauthorized",
+                )));
             }
+            return Err(err);
         }
     };
 

@@ -915,3 +915,102 @@ async fn v1_state_snapshot_and_diff_domain_vs_revision_only() {
     let _ = tx.send(());
     let _ = handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_snapshot_and_diff_handle_55_uris_and_ignore_out_of_prefix_baseline() {
+    let runtime = AxpRuntime::new();
+    for i in 0..55u32 {
+        runtime.state().set(
+            format!("state://app/devices/{i:02}"),
+            "application/json",
+            serde_json::json!({ "paused": false }),
+        );
+    }
+    runtime.state().set(
+        "state://app/other/secret",
+        "application/json",
+        serde_json::json!({ "note": "outside prefix" }),
+    );
+
+    let state = AppState::with_runtime(runtime.clone())
+        .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
+        .expect("valid policy");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let ws = workspace.path().to_str().expect("utf8 ws");
+    let before_all_path = workspace.path().join("before_all.json");
+    let before_all_str = before_all_path.to_str().expect("utf8 before_all");
+
+    let _ = run_json(
+        state_dir.path(),
+        &[
+            "connect",
+            &base_url,
+            "--workspace",
+            ws,
+            "--sandbox-tier",
+            "dev-none",
+            "--json",
+        ],
+    );
+
+    // Full snapshot captures 55 device URIs + 1 other URI = 56 URIs across 2 chunks (50 + 6).
+    let snap_summary = run_json(
+        state_dir.path(),
+        &["state", "snapshot", "-o", before_all_str, "--json"],
+    );
+    assert_eq!(snap_summary["count"], 56);
+
+    // Mutate one device URI and remove the out-of-prefix URI from the server.
+    runtime.state().set(
+        "state://app/devices/00",
+        "application/json",
+        serde_json::json!({ "paused": true }),
+    );
+    runtime.state().remove("state://app/other/secret");
+
+    // Diff with --prefix state://app/devices/ must cover all 55 devices and completely
+    // ignore the baseline URI `state://app/other/secret` outside the prefix.
+    let report = run_json(
+        state_dir.path(),
+        &[
+            "state",
+            "diff",
+            "--against",
+            before_all_str,
+            "--prefix",
+            "state://app/devices/",
+            "--require-changed",
+            "state://app/devices/00#/paused",
+            "--json",
+        ],
+    );
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["before_count"], 55);
+    assert_eq!(report["after_count"], 55);
+    assert_eq!(report["domain_diff_count"], 1);
+    let uris: Vec<&str> = report["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["uri"].as_str().expect("uri"))
+        .collect();
+    assert_eq!(uris, vec!["state://app/devices/00"]);
+
+    let _ = tx.send(());
+    let _ = handle.await;
+}
