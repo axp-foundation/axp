@@ -119,9 +119,11 @@ Reusable agent skills for AXP live in [axp-skills](https://github.com/axp-founda
 Install `axp-cli` and the minimal starter skills (`axp-explore`, `axp-operate`):
 
 ```bash
-cargo install axp-cli --version 1.0.0-beta.7
+cargo install --git https://github.com/axp-foundation/axp axp-cli
 npx skills add axp-foundation/axp-skills --skill axp-explore --skill axp-operate
 ```
+
+Installing from Git builds the current `main` CLI with full `1.0` commands, including `state snapshot` and `state diff`.
 
 For app builders, also install `axp-prototype` and `axp-grill`:
 
