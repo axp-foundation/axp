@@ -28,11 +28,12 @@ use crate::{
     CapabilitySet, ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore,
     JobEngine, JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result,
     RuntimeCapability, SessionOptions, SessionStateContext, SessionStore, StateAccessAuthorizer,
-    StateUriFilter, TerminalScreenStore, Workspace, builtin_registry,
+    TerminalScreenStore, Workspace, builtin_registry,
     environment::{
         ENVIRONMENT_STATE_URI_PREFIX, EnvironmentPolicy, EnvironmentRegistry, parse_environment_uri,
     },
     parse_channel_state_uri, parse_lease_uri,
+    state_store::StateUriBatchFilter,
 };
 
 mod durable_restore;
@@ -1464,7 +1465,8 @@ impl AxpRuntime {
         )
     }
 
-    fn state_uri_filter_for_session(&self, session_id: SessionId) -> StateUriFilter {
+    #[cfg(test)]
+    fn state_uri_filter_for_session(&self, session_id: SessionId) -> crate::StateUriFilter {
         let channels = self.channels.clone();
         let environments = self.environments.clone();
         let sessions = self.sessions.clone();
@@ -1478,6 +1480,32 @@ impl AxpRuntime {
                 &session_id,
                 uri,
             )
+        })
+    }
+
+    fn state_uri_batch_filter_for_session(&self, session_id: SessionId) -> StateUriBatchFilter {
+        let channels = self.channels.clone();
+        let environments = self.environments.clone();
+        let sessions = self.sessions.clone();
+        let state_authorizer = Arc::clone(&self.state_authorizer);
+        Arc::new(move |uris: &[String]| {
+            let authorizer = snapshot_state_authorizer(&state_authorizer);
+            let session_ctx = if authorizer.is_some() {
+                snapshot_session_state_context(&sessions, &session_id)
+            } else {
+                None
+            };
+            uris.iter().position(|uri| {
+                can_access_state_with_context(
+                    &channels,
+                    &environments,
+                    &sessions,
+                    &session_id,
+                    uri,
+                    authorizer.as_deref(),
+                    session_ctx.as_ref(),
+                )
+            })
         })
     }
 
@@ -1688,11 +1716,11 @@ impl AxpRuntime {
         from_seq: u64,
     ) -> Result<crate::StateEventStream> {
         self.active_session(session_id)?;
-        let filter = self.state_uri_filter_for_session(session_id.clone());
+        let filter = self.state_uri_batch_filter_for_session(session_id.clone());
         Ok(self
             .state
             .subscribe_for_session(self.sessions.clone(), session_id.clone(), prefix, from_seq)
-            .with_uri_filter(filter))
+            .with_uri_batch_filter(filter))
     }
 
     /// Open a resumable state change stream for an active session, returning
@@ -1704,10 +1732,48 @@ impl AxpRuntime {
         session_id: SessionId,
     ) -> Result<crate::StateEventStream> {
         self.active_session(&session_id)?;
-        let filter = self.state_uri_filter_for_session(session_id.clone());
+        let authorizer = snapshot_state_authorizer(&self.state_authorizer);
+        let filter = self.state_uri_batch_filter_for_session(session_id.clone());
+        if let Some(auth) = authorizer {
+            if from_seq > 0 {
+                // Compute replay bounds strictly from events authorized for this session so
+                // out-of-window probes (such as `u64::MAX`) cannot leak other tenants' write counts.
+                let (raw_earliest, _raw_latest, buffered) = self.state.replay_window_snapshot();
+                let session_ctx = snapshot_session_state_context(&self.sessions, &session_id);
+                let mut auth_earliest: Option<u64> = None;
+                let mut auth_latest: Option<u64> = None;
+                for (seq, uri) in buffered {
+                    if can_access_state_with_context(
+                        &self.channels,
+                        &self.environments,
+                        &self.sessions,
+                        &session_id,
+                        &uri,
+                        Some(auth.as_ref()),
+                        session_ctx.as_ref(),
+                    ) {
+                        if auth_earliest.is_none() {
+                            auth_earliest = Some(seq);
+                        }
+                        auth_latest = Some(seq);
+                    }
+                }
+                let latest_bound = auth_latest.map_or(1, |l| l.saturating_add(1));
+                if from_seq < raw_earliest || from_seq > latest_bound {
+                    return Err(Error::ReplayGap {
+                        earliest_seq: auth_earliest.unwrap_or(0),
+                        latest_seq: auth_latest.unwrap_or(0),
+                    });
+                }
+            }
+            return Ok(self
+                .state
+                .subscribe_for_session(self.sessions.clone(), session_id, prefix, from_seq)
+                .with_uri_batch_filter(filter));
+        }
         self.state
             .try_subscribe_for_session(prefix, from_seq, self.sessions.clone(), session_id)
-            .map(|stream| stream.with_uri_filter(filter))
+            .map(|stream| stream.with_uri_batch_filter(filter))
     }
 
     /// Describe a single session-visible capability by exposed catalog `name`.
@@ -2664,6 +2730,7 @@ fn can_access_state_with_context(
     }
 }
 
+#[cfg(test)]
 fn can_access_state_in(
     channels: &ChannelRegistry,
     environments: &EnvironmentRegistry,
@@ -5851,5 +5918,88 @@ mod tests {
         assert!(filter("state://app/item"));
         runtime.close_session(&sid).expect("close session");
         assert!(!filter("state://app/item"));
+    }
+
+    #[test]
+    fn state_auth_replay_gap_does_not_leak_cross_tenant_sequences() {
+        let runtime = AxpRuntime::new().with_state_authorizer(Arc::new(TenantStateAuthorizer));
+        let session_a = open_session_with_tenant(&runtime, "alpha");
+        let session_c = open_session_with_tenant(&runtime, "gamma");
+
+        // Tenant alpha writes once (seq 1); tenant beta writes 50 times (seq 2..=51).
+        runtime.state().set(
+            "state://tenant/alpha/1",
+            "application/json",
+            serde_json::json!(1),
+        );
+        for i in 0..50u32 {
+            runtime.state().set(
+                format!("state://tenant/beta/{i}"),
+                "application/json",
+                serde_json::json!(i),
+            );
+        }
+
+        // Tenant alpha probing u64::MAX must only see its own bounds (1, 1), never beta's 51.
+        let err_a = runtime
+            .subscribe_state_for_session_checked(
+                Some("state://tenant/".to_owned()),
+                u64::MAX,
+                session_a.clone(),
+            )
+            .err()
+            .expect("expected ReplayGap for alpha u64::MAX probe");
+        assert!(matches!(
+            err_a,
+            Error::ReplayGap {
+                earliest_seq: 1,
+                latest_seq: 1,
+            }
+        ));
+
+        // Tenant alpha probing beta's sequence count (50) must also see only (1, 1).
+        let err_a_probe = runtime
+            .subscribe_state_for_session_checked(
+                Some("state://tenant/".to_owned()),
+                50,
+                session_a.clone(),
+            )
+            .err()
+            .expect("expected ReplayGap for alpha probe inside beta range");
+        assert!(matches!(
+            err_a_probe,
+            Error::ReplayGap {
+                earliest_seq: 1,
+                latest_seq: 1,
+            }
+        ));
+
+        // Tenant alpha can still legitimately resume at its own next seq (2).
+        assert!(
+            runtime
+                .subscribe_state_for_session_checked(
+                    Some("state://tenant/".to_owned()),
+                    2,
+                    session_a,
+                )
+                .is_ok()
+        );
+
+        // Tenant gamma (zero authorized events) probing u64::MAX sees (0, 0).
+        let err_c = runtime
+            .subscribe_state_for_session_checked(
+                Some("state://tenant/".to_owned()),
+                u64::MAX,
+                session_c,
+            )
+            .err()
+            .expect("expected ReplayGap for gamma u64::MAX probe");
+        assert!(matches!(
+            err_c,
+            Error::ReplayGap {
+                earliest_seq: 0,
+                latest_seq: 0,
+            }
+        ));
     }
 }

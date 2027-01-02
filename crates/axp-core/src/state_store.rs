@@ -21,6 +21,19 @@ pub const DEFAULT_STATE_EVENT_CAPACITY: usize = 1024;
 /// Dynamic URI access filter applied to [`StateEventStream`] notifications.
 pub type StateUriFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Batch URI access filter returning the index of the first authorized URI in the slice.
+///
+/// Allows policy evaluation to snapshot session and authorizer state once per batch
+/// instead of once per skipped event.
+pub(crate) type StateUriBatchFilter = Arc<dyn Fn(&[String]) -> Option<usize> + Send + Sync>;
+
+enum StreamUriFilter {
+    Single(StateUriFilter),
+    Batch(StateUriBatchFilter),
+}
+
+const FILTER_BATCH_SIZE: usize = 256;
+
 /// Read-only snapshot of a session's identity and policy context passed to
 /// [`StateAccessAuthorizer::can_access`].
 #[derive(Debug, Clone)]
@@ -613,6 +626,21 @@ impl HostStateStore {
         Ok(())
     }
 
+    /// Snapshot the current replay buffer `(earliest_seq, latest_seq, events)` for
+    /// authorization-aware replay window validation without holding the store lock
+    /// during authorizer callbacks.
+    pub(crate) fn replay_window_snapshot(&self) -> (u64, u64, Vec<(u64, String)>) {
+        let inner = self.read_inner();
+        let latest_seq = inner.next_seq.saturating_sub(1);
+        let earliest_seq = inner.events.front().map_or(inner.next_seq, |e| e.seq);
+        let events = inner
+            .events
+            .iter()
+            .map(|e| (e.seq, e.uri.clone()))
+            .collect();
+        (earliest_seq, latest_seq, events)
+    }
+
     /// Open a resumable [`StateEventStream`] starting at inclusive sequence `from_seq`,
     /// optionally filtered by URI `prefix`, failing with [`Error::ReplayGap`] if
     /// `from_seq > 0` falls outside the retained replay window.
@@ -656,7 +684,7 @@ pub struct StateEventStream {
     prefix: Option<String>,
     cursor: u64,
     session_guard: Option<(SessionStore, SessionId)>,
-    uri_filter: Option<StateUriFilter>,
+    uri_filter: Option<StreamUriFilter>,
 }
 
 const _: fn() = || {
@@ -671,7 +699,17 @@ impl StateEventStream {
     /// advancing the stream cursor past them.
     #[must_use]
     pub fn with_uri_filter(mut self, filter: StateUriFilter) -> Self {
-        self.uri_filter = Some(filter);
+        self.uri_filter = Some(StreamUriFilter::Single(filter));
+        self
+    }
+
+    /// Attach a batch URI access filter to this stream.
+    ///
+    /// The filter receives candidate URIs in sequence order and returns the index of
+    /// the first authorized URI, allowing context snapshots to be amortized per batch.
+    #[must_use]
+    pub(crate) fn with_uri_batch_filter(mut self, filter: StateUriBatchFilter) -> Self {
+        self.uri_filter = Some(StreamUriFilter::Batch(filter));
         self
     }
 
@@ -684,6 +722,19 @@ impl StateEventStream {
     pub async fn next(&mut self) -> Option<StateChangeEvent> {
         enum Step {
             Yield(StateChangeEvent),
+            Closed,
+            Wait,
+        }
+        enum ScanOutcome {
+            Yield(StateChangeEvent),
+            FilterBatch {
+                seqs: Vec<u64>,
+                uris: Vec<String>,
+                advance_to: u64,
+                reached_end: bool,
+                closed: bool,
+                next_seq: u64,
+            },
             Closed,
             Wait,
         }
@@ -711,47 +762,121 @@ impl StateEventStream {
             }
 
             let step = loop {
-                let candidate = {
+                let outcome = {
                     let inner = self.store.read_inner();
                     if self.cursor > 0 && inner.events.front().is_some_and(|e| e.seq > self.cursor)
                     {
                         return None;
                     }
-                    let found = inner
-                        .events
-                        .iter()
-                        .find(|evt| {
-                            evt.seq >= self.cursor
-                                && self
-                                    .prefix
+                    let start = inner.events.partition_point(|e| e.seq < self.cursor);
+                    if self.uri_filter.is_none() {
+                        let found = inner
+                            .events
+                            .iter()
+                            .skip(start)
+                            .find(|evt| {
+                                self.prefix
                                     .as_deref()
                                     .is_none_or(|p| evt.uri.starts_with(p))
-                        })
-                        .cloned();
-                    match found {
-                        Some(evt) => Ok(evt),
-                        None if inner.closed => Err(true),
-                        None => {
-                            // Every event so far was checked, so a later gap starts here.
-                            self.cursor = self.cursor.max(inner.next_seq);
-                            Err(false)
+                            })
+                            .cloned();
+                        match found {
+                            Some(evt) => {
+                                self.cursor = evt.seq.saturating_add(1);
+                                ScanOutcome::Yield(evt)
+                            }
+                            None if inner.closed => ScanOutcome::Closed,
+                            None => {
+                                // Every event so far was checked, so a later gap starts here.
+                                self.cursor = self.cursor.max(inner.next_seq);
+                                ScanOutcome::Wait
+                            }
+                        }
+                    } else {
+                        let mut seqs = Vec::new();
+                        let mut uris = Vec::new();
+                        let mut last_seq = None;
+                        let mut reached_end = true;
+                        for evt in inner.events.iter().skip(start) {
+                            last_seq = Some(evt.seq);
+                            if self
+                                .prefix
+                                .as_deref()
+                                .is_none_or(|p| evt.uri.starts_with(p))
+                            {
+                                seqs.push(evt.seq);
+                                uris.push(evt.uri.clone());
+                                if seqs.len() >= FILTER_BATCH_SIZE {
+                                    reached_end = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if seqs.is_empty() {
+                            if inner.closed {
+                                ScanOutcome::Closed
+                            } else {
+                                self.cursor = self.cursor.max(inner.next_seq);
+                                ScanOutcome::Wait
+                            }
+                        } else {
+                            let advance_to = last_seq.map_or(self.cursor, |s| s.saturating_add(1));
+                            ScanOutcome::FilterBatch {
+                                seqs,
+                                uris,
+                                advance_to,
+                                reached_end,
+                                closed: inner.closed,
+                                next_seq: inner.next_seq,
+                            }
                         }
                     }
                 };
 
-                match candidate {
-                    Ok(evt) => {
-                        self.cursor = evt.seq.saturating_add(1);
-                        if self
-                            .uri_filter
-                            .as_ref()
-                            .is_none_or(|filter| filter(&evt.uri))
-                        {
-                            break Step::Yield(evt);
+                match outcome {
+                    ScanOutcome::Yield(evt) => break Step::Yield(evt),
+                    ScanOutcome::Closed => break Step::Closed,
+                    ScanOutcome::Wait => break Step::Wait,
+                    ScanOutcome::FilterBatch {
+                        seqs,
+                        uris,
+                        advance_to,
+                        reached_end,
+                        closed,
+                        next_seq,
+                    } => {
+                        let matched_idx = match self.uri_filter.as_ref().expect("checked is_some") {
+                            StreamUriFilter::Single(f) => uris.iter().position(|uri| f(uri)),
+                            StreamUriFilter::Batch(f) => f(&uris),
+                        };
+                        match matched_idx {
+                            Some(idx) => {
+                                let hit_seq = seqs[idx];
+                                let evt = {
+                                    let inner = self.store.read_inner();
+                                    if inner.events.front().is_some_and(|e| e.seq > hit_seq) {
+                                        return None;
+                                    }
+                                    let pos = inner.events.partition_point(|e| e.seq < hit_seq);
+                                    inner.events.get(pos).filter(|e| e.seq == hit_seq).cloned()
+                                };
+                                self.cursor = hit_seq.saturating_add(1);
+                                if let Some(evt) = evt {
+                                    break Step::Yield(evt);
+                                }
+                            }
+                            None => {
+                                if reached_end {
+                                    self.cursor = self.cursor.max(next_seq);
+                                    if closed {
+                                        break Step::Closed;
+                                    }
+                                    break Step::Wait;
+                                }
+                                self.cursor = advance_to;
+                            }
                         }
                     }
-                    Err(true) => break Step::Closed,
-                    Err(false) => break Step::Wait,
                 }
             };
 
@@ -1117,5 +1242,58 @@ mod tests {
         let entry = store.read("state://test/max").unwrap();
         assert_eq!(entry.revision, axp_proto::MAX_SAFE_INTEGER);
         assert_eq!(entry.value, serde_json::json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn replay_skips_500_unauthorized_events_in_single_pass_and_delivers_authorized() {
+        let store = HostStateStore::with_event_capacity(1024);
+        for i in 0..500u32 {
+            store.set(
+                format!("state://tenant/other/{i}"),
+                "application/json",
+                serde_json::json!({ "idx": i }),
+            );
+        }
+        store.set(
+            "state://tenant/mine/1",
+            "application/json",
+            serde_json::json!({ "ok": true }),
+        );
+        for i in 500..510u32 {
+            store.set(
+                format!("state://tenant/other/{i}"),
+                "application/json",
+                serde_json::json!({ "idx": i }),
+            );
+        }
+        store.set(
+            "state://tenant/mine/2",
+            "application/json",
+            serde_json::json!({ "ok": 2 }),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let mut stream = store
+            .subscribe(Some("state://tenant/".to_owned()), 0)
+            .with_uri_batch_filter(Arc::new(move |uris: &[String]| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                uris.iter()
+                    .position(|u| u.starts_with("state://tenant/mine/"))
+            }));
+
+        let first = stream.next().await.expect("mine/1");
+        assert_eq!(first.uri, "state://tenant/mine/1");
+        assert_eq!(first.seq, 501);
+
+        let second = stream.next().await.expect("mine/2");
+        assert_eq!(second.uri, "state://tenant/mine/2");
+        assert_eq!(second.seq, 512);
+
+        // 500 unauthorized events spanned 2 batches (256 + 245) + 1 batch for mine/2 = 3 snapshots total.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        store.close_subscribers();
+        assert!(stream.next().await.is_none());
     }
 }
